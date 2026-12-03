@@ -40,6 +40,9 @@ type Config struct {
 	Prompt     string // rendered prompt; may contain ANSI styles and newlines
 	ContPrompt string // prompt for continuation lines of a multi-line command
 	Initial    string // initial buffer contents
+	// PromptStart is written once before the prompt is first drawn, such
+	// as terminal integration sequences; it must not move the cursor.
+	PromptStart string
 
 	History   History                                  // optional
 	Complete  func(line string, cursor int) Completion // optional
@@ -47,6 +50,12 @@ type Config struct {
 	// NeedsMore reports whether the text is an incomplete command, in which
 	// case Enter inserts a newline instead of accepting.
 	NeedsMore func(line string) bool
+	// SuggestMore is asked for an autosuggestion when history has none,
+	// such as a file name being typed. It returns the whole suggested line.
+	SuggestMore func(line string) (string, bool)
+	// EditExternal edits text in an external editor, for Ctrl-X Ctrl-E. It
+	// is called with the terminal in its normal mode.
+	EditExternal func(text string) (string, bool)
 }
 
 // Request is handed to the shell when the user finishes editing.
@@ -113,6 +122,18 @@ type model struct {
 
 	killed string // last killed text, for Ctrl-Y
 
+	undo       []snapshot // states to go back to with Ctrl-_
+	lastTyping bool       // the last edit typed a character, merged into one undo step
+	ctrlX      bool       // Ctrl-X was pressed, starting a two-key binding
+
+	// Alt-. cycles through the last arguments of previous commands.
+	lastArgItems []string
+	lastArgIdx   int // -1 when not cycling
+	lastArgStart int
+	lastArgLen   int
+
+	wantExternal bool // Ctrl-X Ctrl-E: edit the line in an external editor
+
 	comp   *compState
 	search *searchState
 
@@ -134,6 +155,7 @@ func (m *model) reset(cfg Config) {
 	m.buf = []rune(cfg.Initial)
 	m.pos = len(m.buf)
 	m.histIdx, m.histLoaded, m.histItems = -1, false, nil
+	m.undo, m.lastTyping, m.ctrlX, m.lastArgIdx = nil, false, false, -1
 	m.comp, m.search = nil, nil
 	m.done, m.doneSuffix = nil, ""
 	m.updateSuggestion()
@@ -165,15 +187,23 @@ func (m *model) edited() {
 
 func (m *model) updateSuggestion() {
 	m.suggestion = ""
-	if m.cfg.History == nil || len(m.buf) == 0 || m.pos != len(m.buf) {
+	if len(m.buf) == 0 || m.pos != len(m.buf) {
 		return
 	}
 	t := m.text()
 	if strings.TrimSpace(t) == "" {
 		return
 	}
-	if s, ok := m.cfg.History.Suggest(t); ok && strings.HasPrefix(s, t) && len(s) > len(t) {
+	if m.cfg.History == nil {
+		// Only the fallback below.
+	} else if s, ok := m.cfg.History.Suggest(t); ok && strings.HasPrefix(s, t) && len(s) > len(t) {
 		m.suggestion = s
+		return
+	}
+	if m.cfg.SuggestMore != nil {
+		if s, ok := m.cfg.SuggestMore(t); ok && strings.HasPrefix(s, t) && len(s) > len(t) {
+			m.suggestion = s
+		}
 	}
 }
 
@@ -266,7 +296,144 @@ func (m *model) update(ev any) cmd {
 	return nil
 }
 
+type snapshot struct {
+	text string
+	pos  int
+}
+
+const maxUndo = 200
+
+// updateEdit handles a key while editing, keeping the undo history.
 func (m *model) updateEdit(msg term.Key) cmd {
+	key := msg.String()
+	if m.ctrlX {
+		m.ctrlX = false
+		switch key {
+		case "ctrl+e":
+			m.wantExternal = m.cfg.EditExternal != nil
+		case "ctrl+u":
+			m.undoEdit()
+		}
+		return nil
+	}
+	switch key {
+	case "ctrl+x":
+		m.ctrlX = true
+		return nil
+	case "ctrl+_", "ctrl+/":
+		m.undoEdit()
+		return nil
+	}
+	if key != "alt+." && key != "alt+_" {
+		m.lastArgIdx = -1
+	}
+	before := snapshot{m.text(), m.pos}
+	c := m.editKey(msg)
+	if m.text() != before.text {
+		typing := msg.Text != "" && msg.Text != " "
+		if !typing || !m.lastTyping {
+			m.undo = append(m.undo, before)
+			if len(m.undo) > maxUndo {
+				m.undo = m.undo[1:]
+			}
+		}
+		m.lastTyping = typing
+	}
+	return c
+}
+
+func (m *model) undoEdit() {
+	if len(m.undo) == 0 {
+		return
+	}
+	s := m.undo[len(m.undo)-1]
+	m.undo = m.undo[:len(m.undo)-1]
+	m.buf, m.pos = []rune(s.text), s.pos
+	m.lastTyping = false
+	m.comp = nil
+	m.edited()
+	if m.pos != len(m.buf) {
+		m.suggestion = ""
+	}
+}
+
+// yankLastArg implements Alt-.: insert the last word of the previous
+// command, or, pressed again, of the one before it.
+func (m *model) yankLastArg() {
+	if m.cfg.History == nil {
+		return
+	}
+	if m.lastArgIdx < 0 {
+		m.lastArgItems = m.cfg.History.PrefixMatches("", 100)
+		m.lastArgIdx, m.lastArgStart, m.lastArgLen = 0, m.pos, 0
+	} else {
+		m.deleteRange(m.lastArgStart, m.lastArgStart+m.lastArgLen, false)
+		m.pos = m.lastArgStart
+		m.lastArgIdx++
+	}
+	for ; m.lastArgIdx < len(m.lastArgItems); m.lastArgIdx++ {
+		words := shellWords(m.lastArgItems[m.lastArgIdx])
+		if len(words) > 0 {
+			w := words[len(words)-1]
+			m.insert(w)
+			m.lastArgLen = len([]rune(w))
+			return
+		}
+	}
+	m.lastArgIdx = len(m.lastArgItems) - 1 // stay at the oldest
+	m.lastArgLen = 0
+}
+
+// shellWords splits a command line into words the way history expansion
+// sees them: quotes are kept, and operators are words of their own.
+func shellWords(line string) []string {
+	var words []string
+	var cur strings.Builder
+	flush := func() {
+		if cur.Len() > 0 {
+			words = append(words, cur.String())
+			cur.Reset()
+		}
+	}
+	var quote rune
+	rs := []rune(line)
+	for i := 0; i < len(rs); i++ {
+		c := rs[i]
+		switch {
+		case quote != 0:
+			cur.WriteRune(c)
+			if c == quote {
+				quote = 0
+			} else if c == '\\' && quote == '"' && i+1 < len(rs) {
+				i++
+				cur.WriteRune(rs[i])
+			}
+		case c == '\'' || c == '"':
+			quote = c
+			cur.WriteRune(c)
+		case c == '\\' && i+1 < len(rs):
+			cur.WriteRune(c)
+			i++
+			cur.WriteRune(rs[i])
+		case c == ' ' || c == '\t' || c == '\n':
+			flush()
+		case strings.ContainsRune("|&;<>()", c):
+			flush()
+			op := string(c)
+			for i+1 < len(rs) && strings.ContainsRune("|&;<>", rs[i+1]) && len(op) < 3 {
+				i++
+				op += string(rs[i])
+			}
+			words = append(words, op)
+		default:
+			cur.WriteRune(c)
+		}
+	}
+	flush()
+	return words
+}
+
+func (m *model) editKey(msg term.Key) cmd {
 	key := msg.String()
 
 	// Completion menu navigation.
@@ -397,6 +564,8 @@ func (m *model) updateEdit(msg term.Key) cmd {
 		m.complete()
 	case "ctrl+r":
 		return m.startSearch()
+	case "alt+.", "alt+_":
+		m.yankLastArg()
 	case "esc":
 		m.suggestion = ""
 	default:

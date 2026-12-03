@@ -113,6 +113,7 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 	t.write("\x1b[?2004h") // bracketed paste
 	defer t.write("\x1b[?2004l")
 	t.freshLine(m.width)
+	t.write(m.cfg.PromptStart)
 	t.cursorRow, t.lastFrame = 0, ""
 	for _, c := range cmds {
 		t.start(c)
@@ -187,6 +188,30 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 			}
 			dirty = true
 		}
+		if m.wantExternal {
+			m.wantExternal = false
+			// Hand the terminal to the editor, then take it back.
+			t.clear()
+			t.write("\x1b[?2004l")
+			_ = term.Restore(t.in.Fd(), saved)
+			text, ok := m.cfg.EditExternal(m.text())
+			if _, err := term.MakeRaw(t.in.Fd()); err != nil {
+				return Request{}, err
+			}
+			t.write("\x1b[?2004h")
+			t.freshLine(m.width)
+			if ok {
+				// Like bash, run what was edited.
+				text = strings.TrimRight(text, "\n")
+				m.setBuffer(text)
+				if strings.TrimSpace(text) != "" {
+					m.finish(Request{Line: text}, "")
+				} else {
+					m.edited()
+				}
+			}
+			dirty = true
+		}
 		if m.clearScreen {
 			m.clearScreen = false
 			t.write("\x1b[H\x1b[2J")
@@ -196,6 +221,17 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 	t.render(m, true)
 	req := *m.done
 	return req, nil
+}
+
+// clear erases what was drawn, leaving the cursor where it started.
+func (t *terminal) clear() {
+	var b strings.Builder
+	if t.cursorRow > 0 {
+		b.WriteString("\x1b[" + strconv.Itoa(t.cursorRow) + "A")
+	}
+	b.WriteString("\r\x1b[J")
+	t.write(b.String())
+	t.cursorRow, t.lastFrame = 0, ""
 }
 
 // readable reports whether input is waiting, within timeout milliseconds.

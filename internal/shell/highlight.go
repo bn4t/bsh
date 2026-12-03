@@ -22,6 +22,7 @@ const (
 	hlComment  = "90"   // gray: # comments
 	hlAssign   = "34"   // blue: NAME= in assignments
 	hlOption   = "37"   // white-ish: -flags
+	hlPath     = "4"    // underlined: an existing file
 )
 
 func paint(code, s string) string {
@@ -109,7 +110,7 @@ func (sh *Shell) highlight(line string) string {
 			}
 			switch {
 			case afterRedirect:
-				b.WriteString(sh.paintWord(word, ""))
+				b.WriteString(sh.paintWord(word, sh.pathStyle(word)))
 				afterRedirect = false
 			case cmdPos && shellKeywords[word]:
 				b.WriteString(paint(hlKeyword, word))
@@ -135,7 +136,7 @@ func (sh *Shell) highlight(line string) string {
 			case strings.HasPrefix(word, "-"):
 				b.WriteString(sh.paintWord(word, hlOption))
 			default:
-				b.WriteString(sh.paintWord(word, ""))
+				b.WriteString(sh.paintWord(word, sh.pathStyle(word)))
 			}
 			i = j
 		}
@@ -427,4 +428,12 @@ func (c *commandCache) all(path string) []string {
 		}
 	}
 	return c.sorted
+}
+
+// pathStyle underlines a word naming an existing file, like fish.
+func (sh *Shell) pathStyle(word string) string {
+	if sh.isPath(word) {
+		return hlPath
+	}
+	return ""
 }

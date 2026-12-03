@@ -12,9 +12,14 @@ searchable history.
   suspend and resume properly.
 - **SQLite history**: every command is stored with its directory, exit
   status, duration, session and timestamp, and can be searched by any of them.
-- **Line editor** built on [Bubble Tea](https://github.com/charmbracelet/bubbletea) v2
-  and [Lip Gloss](https://github.com/charmbracelet/lipgloss): syntax highlighting,
-  fish-style autosuggestions, tab completion, and a Ctrl‑R history search panel.
+- **Line editor** written from scratch (raw mode, key decoding, rendering in
+  `internal/term` and `internal/editor`): syntax highlighting, fish-style
+  autosuggestions from history and file names, tab completion, a Ctrl‑R
+  history search panel, undo, and bash's history expansion (`!!`, `!$`, `^a^b`).
+- **Terminal integration**: prompt marks (OSC 133) for jumping between
+  commands, the working directory (OSC 7) for new tabs, and the window title.
+- **Few dependencies**: SQLite ([modernc.org/sqlite](https://modernc.org/sqlite),
+  pure Go) and `golang.org/x/sys`. No cgo.
 
 ## Install
 
@@ -56,6 +61,9 @@ commands, and the exit status of failed ones.
 | `Ctrl‑W`, `Alt‑Backspace`, `Alt‑D` | delete word back / back (alnum) / forward |
 | `Ctrl‑U`, `Ctrl‑K`, `Ctrl‑Y` | kill to start / to end, yank |
 | `Ctrl‑T`, `Ctrl‑L` | transpose, clear screen |
+| `Alt‑.` | insert the last argument of the previous command; again for older ones |
+| `Ctrl‑_`, `Ctrl‑X Ctrl‑U` | undo |
+| `Ctrl‑X Ctrl‑E` | edit the line in `$VISUAL` / `$EDITOR`, then run it |
 | `Ctrl‑C`, `Ctrl‑D` | abandon line, exit on an empty line |
 | `Ctrl‑Z` (while a command runs) | stop it; `fg` / `bg` continue it |
 
@@ -63,6 +71,18 @@ In the search panel: type to filter (all words must match), `↑/↓` select,
 `Enter` runs, `Tab` puts the command on the line for editing, `Esc` cancels.
 
 Typeahead is kept: keys you type while a command runs go to the next prompt.
+
+When history has no suggestion, bsh suggests the only file or command name
+that completes the word being typed. Arguments naming existing files are
+underlined. An unknown command gets a "did you mean" hint (define
+`command_not_found_handle` to replace it, as in bash).
+
+History expansion works as in bash: `!!`, `!n`, `!-n`, `!prefix`, `!?text?`,
+word designators (`!$`, `!^`, `!*`, `!!:2`, `!!:1-3`), modifiers (`:h`, `:t`,
+`:r`, `:e`) and `^old^new`. The expanded line is printed before it runs.
+
+Set `BSH_TERM_INTEGRATION=0` to turn off the OSC sequences, or `BSH_TITLE=0`
+to keep bsh from setting the window title.
 
 ## History
 
@@ -84,6 +104,15 @@ history path                    where the database is
 The builtin also works from other shells, e.g. `bsh -c 'history search docker'`
 (non-interactive shells query history but never record it). It's plain SQLite,
 so `sqlite3 "$(bsh -c 'history path')"` works too.
+
+## Bash compatibility
+
+Beyond the basics, bsh supports: file descriptors above 2 (`exec 3>&1`,
+`{fd}>file`, `N<>file`, `>|`, `read -u`), `printf -v`/`%q`/`%(fmt)T`,
+`PIPESTATUS`, `FUNCNAME`, `BASHPID`, `SECONDS`, `EPOCHREALTIME`,
+`declare -i/-l/-u`, extglob in parameter expansions, `wait -n`, `read -t`,
+`caller`, `ulimit` and `command_not_found_handle`. `BASH_VERSION` reports 5.2
+so that scripts checking for bash run.
 
 ## Job control
 
@@ -108,14 +137,15 @@ control, and background jobs run in the shell's process group.
 main.go                    flags, mode selection (main_test.go drives bsh on a pty)
 internal/sh/               bsh's own parser and interpreter (fork of mvdan.cc/sh), incl. job control
 internal/shell/            interpreter wiring, prompt, highlighting, completion, builtins
-internal/editor/           Bubble Tea line editor, search panel, completion menu
+internal/editor/           line editor, search panel, completion menu
+internal/term/             raw mode, key decoding, display width, styles
 internal/history/          SQLite store, search, suggestions, bash/zsh import
 ```
 
 ## Known limitations
 
 - Some bash builtins aren't implemented yet (`complete`, `compgen`, `bind`,
-  `fc`, `coproc`, parts of `shopt`).
+  `fc`, `coproc`, parts of `shopt`), nor `DEBUG`/`RETURN` traps.
 - A job stopped with `Ctrl‑Z` while a shell function or loop runs only stops
   the program; the rest of the function or loop is abandoned rather than
   resumable with `fg`.

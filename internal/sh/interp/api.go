@@ -129,6 +129,10 @@ type Runner struct {
 	// to report a started process via [Runner.reportBgStart].
 	execHandlerIsDefault bool
 
+	// notFoundHint returns text to add to "command not found", such as a
+	// suggestion for what was meant.
+	notFoundHint func(name string) string
+
 	// openHandler is a function responsible for opening files. It must not be nil.
 	openHandler OpenHandlerFunc
 
@@ -179,11 +183,11 @@ type Runner struct {
 
 	inLoop       bool
 	inFunc       bool
-	funcStack    []string  // names of the functions being called, innermost last
+	funcStack    []string        // names of the functions being called, innermost last
 	fds          map[int]extraFD // descriptors 3 and up; copied on write
-	funcLines    []uint    // the lines they were called from, for caller
-	pipeStatus   []int     // exit codes of the last pipeline, for PIPESTATUS
-	secondsBase  time.Time // when SECONDS was zero; zero means shell start
+	funcLines    []uint          // the lines they were called from, for caller
+	pipeStatus   []int           // exit codes of the last pipeline, for PIPESTATUS
+	secondsBase  time.Time       // when SECONDS was zero; zero means shell start
 	inSource     bool
 	handlingTrap bool // whether we're currently in a trap callback
 
@@ -834,6 +838,15 @@ func ExecHandler(f ExecHandlerFunc) RunnerOption {
 // The last exec handler is always [DefaultExecHandler](2 * time.Second).
 // It only runs if every middleware calls "next", so a middleware which
 // never does replaces it, along with any middlewares after it.
+// NotFoundHint sets a function whose result is appended to the "command
+// not found" error, such as a suggestion for what was meant.
+func NotFoundHint(f func(name string) string) RunnerOption {
+	return func(r *Runner) error {
+		r.notFoundHint = f
+		return nil
+	}
+}
+
 func ExecHandlers(middlewares ...func(next ExecHandlerFunc) ExecHandlerFunc) RunnerOption {
 	return func(r *Runner) error {
 		r.execHandlerIsDefault = false
@@ -1214,6 +1227,7 @@ func (r *Runner) Reset() {
 		callHandler:          r.callHandler,
 		execHandler:          r.execHandler,
 		execHandlerIsDefault: r.execHandlerIsDefault,
+		notFoundHint:         r.notFoundHint,
 		openHandler:          r.openHandler,
 		readDirHandler:       r.readDirHandler,
 		statHandler:          r.statHandler,
@@ -1548,6 +1562,7 @@ func (r *Runner) subshell(background bool) *Runner {
 		callHandler:          r.callHandler,
 		execHandler:          r.execHandler,
 		execHandlerIsDefault: r.execHandlerIsDefault,
+		notFoundHint:         r.notFoundHint,
 		openHandler:          r.openHandler,
 		readDirHandler:       r.readDirHandler,
 		statHandler:          r.statHandler,

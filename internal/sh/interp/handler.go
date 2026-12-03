@@ -178,9 +178,24 @@ func DefaultExecHandler(killTimeout time.Duration) ExecHandlerFunc {
 		if err != nil {
 			if strings.ContainsRune(args[0], '/') {
 				fmt.Fprintf(hc.Stderr, "bsh: %s: No such file or directory\n", args[0])
-			} else {
-				fmt.Fprintf(hc.Stderr, "bsh: %s: command not found\n", args[0])
+				return ExitStatus(127)
 			}
+			if r := hc.runner; r != nil && r.Funcs["command_not_found_handle"] != nil {
+				// Like bash, run the user's handler in a subshell.
+				r2 := r.subshell(false)
+				r2.stdin, r2.stdout, r2.stderr = hc.runner.stdin, hc.Stdout, hc.Stderr
+				r2.call(ctx, hc.Pos, append([]string{"command_not_found_handle"}, args...))
+				r2.exitSubshell()
+				if r2.exit.code != 0 {
+					return ExitStatus(r2.exit.code)
+				}
+				return nil
+			}
+			hint := ""
+			if r := hc.runner; r != nil && r.notFoundHint != nil {
+				hint = r.notFoundHint(args[0])
+			}
+			fmt.Fprintf(hc.Stderr, "bsh: %s: command not found%s\n", args[0], hint)
 			return ExitStatus(127)
 		}
 		if g := jobGroupFrom(ctx); g != nil && hc.runner.jc != nil {

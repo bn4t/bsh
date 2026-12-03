@@ -45,7 +45,9 @@ type Shell struct {
 	parser *syntax.Parser
 	hist   *history.Store
 
-	jobControl bool
+	jobControl      bool
+	termIntegration bool      // write OSC 133/7/2 sequences for the terminal
+	paths           pathCache // which words name files, for highlighting
 
 	lastStatus   int
 	lastDuration time.Duration
@@ -89,6 +91,11 @@ func New(opts Options) (*Shell, error) {
 		interp.Params(params...),
 		interp.Builtin("history", sh.historyHandler),
 		interp.BackgroundContext(sh.jobsCtx),
+	}
+	if opts.Interactive {
+		runnerOpts = append(runnerOpts, interp.NotFoundHint(sh.notFoundHint))
+		sh.termIntegration = term.IsTerminal(os.Stdout.Fd()) && os.Getenv("TERM") != "dumb" &&
+			os.Getenv("BSH_TERM_INTEGRATION") != "0"
 	}
 	if opts.Interactive && term.IsTerminal(int(os.Stdin.Fd())) {
 		// Like bash, an interactive shell on a terminal has job control.
@@ -354,12 +361,15 @@ func (sh *Shell) Interactive() int {
 			cancel()
 		}
 		return editor.Config{
-			Prompt:     sh.prompt(),
-			ContPrompt: sh.contPrompt(),
-			History:    sh.editorHistory(),
-			Complete:   sh.complete,
-			Highlight:  sh.highlight,
-			NeedsMore:  sh.needsMore,
+			Prompt:       sh.prompt() + sh.promptEnd(),
+			ContPrompt:   sh.contPrompt(),
+			PromptStart:  sh.promptStart(),
+			History:      sh.editorHistory(),
+			Complete:     sh.complete,
+			Highlight:    sh.highlight,
+			NeedsMore:    sh.needsMore,
+			SuggestMore:  sh.suggestMore,
+			EditExternal: sh.editExternal,
 		}
 	}
 	handle := func(req editor.Request) editor.Response {
@@ -375,8 +385,17 @@ func (sh *Shell) Interactive() int {
 			sh.lastStatus = 130
 			sh.warnedJobs = false
 		case strings.TrimSpace(req.Line) != "":
+			line, changed, err := sh.expandHistory(req.Line)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "bsh: %v\n", err)
+				sh.lastStatus = 1
+				return editor.Response{Next: nextPrompt()}
+			}
+			if changed {
+				fmt.Println(line) // like bash, show what runs
+			}
 			exited := false
-			runCtx(func(ctx context.Context) { exited = sh.execLine(ctx, req.Line) })
+			runCtx(func(ctx context.Context) { exited = sh.execLine(ctx, line) })
 			if exited {
 				if sh.stoppedJobsWarning() {
 					return editor.Response{Next: nextPrompt()}
@@ -434,7 +453,9 @@ var signalMessages = map[syscall.Signal]string{
 func (sh *Shell) execLine(ctx context.Context, line string) bool {
 	cwd := sh.runner.Dir
 	start := time.Now()
+	sh.commandStart(line)
 	status, exited := sh.runInteractive(ctx, line, "")
+	sh.commandEnd(status)
 	sh.lastDuration = time.Since(start)
 	sh.lastStatus = status
 	sh.cmdNumber++

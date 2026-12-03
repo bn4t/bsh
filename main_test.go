@@ -46,6 +46,7 @@ func startSession(t *testing.T) *session {
 		"BSH_TEST_MAIN=1",
 		"BSH_HISTFILE="+filepath.Join(dir, "history.db"),
 		"TERM=xterm-256color",
+		"BSH_TERM_INTEGRATION=0",
 		"PROMPT_COMMAND=",
 	)
 	f, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 30, Cols: 100})

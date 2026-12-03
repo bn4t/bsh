@@ -414,3 +414,18 @@ func (s *Store) Stats(ctx context.Context, topN int) (Stats, error) {
 
 // ErrUnknownFormat is returned by Import for an unrecognized history file.
 var ErrUnknownFormat = errors.New("unknown history format")
+
+// Get returns the entry with the given id.
+func (s *Store) Get(ctx context.Context, id int64) (Entry, bool) {
+	var e Entry
+	var started, dur int64
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, command, cwd, exit_code, started_at, duration_ms, session, hostname FROM history WHERE id = ?`, id).
+		Scan(&e.ID, &e.Command, &e.Cwd, &e.ExitCode, &started, &dur, &e.Session, &e.Hostname)
+	if err != nil {
+		return Entry{}, false
+	}
+	e.StartedAt = time.UnixMilli(started)
+	e.Duration = time.Duration(dur) * time.Millisecond
+	return e, true
+}

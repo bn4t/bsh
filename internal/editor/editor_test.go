@@ -173,3 +173,32 @@ func TestCtrlJAccepts(t *testing.T) {
 		t.Fatalf("ctrl+j should accept the line, got %q", m.text())
 	}
 }
+
+func TestUndo(t *testing.T) {
+	m := newModel(Config{})
+	typeKeys(m, "echo hello world", "ctrl+w", "ctrl+_")
+	if got := m.text(); got != "echo hello world" {
+		t.Fatalf("undo of ctrl+w = %q", got)
+	}
+	typeKeys(m, "ctrl+_")
+	if got := m.text(); got != "echo hello " {
+		t.Fatalf("undo of typing a word = %q", got)
+	}
+	typeKeys(m, "ctrl+x", "ctrl+u")
+	if got := m.text(); got != "echo hello" {
+		t.Fatalf("ctrl+x ctrl+u = %q", got)
+	}
+}
+
+func TestYankLastArg(t *testing.T) {
+	h := fakeHistory{cmds: []string{"cp a.txt 'b c.txt'", "vim notes.md > /dev/null"}}
+	m := newModel(Config{History: h})
+	typeKeys(m, "cat ", "alt+.")
+	if got := m.text(); got != "cat 'b c.txt'" {
+		t.Fatalf("alt+. = %q", got)
+	}
+	typeKeys(m, "alt+.")
+	if got := m.text(); got != "cat /dev/null" {
+		t.Fatalf("alt+. again = %q", got)
+	}
+}
