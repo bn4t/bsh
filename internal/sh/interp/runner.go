@@ -585,7 +585,7 @@ func (r *Runner) reportBgStart(pid int) {
 }
 
 func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
-	oldIn, oldOut, oldErr := r.stdin, r.stdout, r.stderr
+	oldIn, oldOut, oldErr, oldFDs := r.stdin, r.stdout, r.stderr, r.fds
 	n := len(r.holds)
 	defer func() { r.releaseHolds(n) }()
 	var files []*stmtHold // excluding process substitutions, for exec
@@ -622,6 +622,9 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 		}
 		r.cmd(ctx, st.Cmd)
 		r.execHolds = nil
+		if _, ok := st.Cmd.(*syntax.CallExpr); ok {
+			r.pipeStatus = append(r.pipeStatus[:0:0], int(r.exit.code))
+		}
 	}
 	if st.Negated {
 		if r.exit.ok() {
@@ -652,7 +655,7 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 		}
 		r.keptFiles = append(r.keptFiles, files...)
 	} else if len(st.Redirs) > 0 {
-		r.stdin, r.stdout, r.stderr = oldIn, oldOut, oldErr
+		r.stdin, r.stdout, r.stderr, r.fds = oldIn, oldOut, oldErr, oldFDs
 	}
 }
 
@@ -792,6 +795,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				r2.pipeElem(ctx, cm.X, pw, nil)
 				r2.exitSubshell()
 			})
+			var yStatus []int
 			if r.opts[optLastPipe] {
 				// Like Bash, the shell holds its stdin while the command runs.
 				oldIn := r.stdin
@@ -799,6 +803,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				r.stmt(ctx, cm.Y)
 				r.stdin = oldIn
 				pr.Close()
+				yStatus = pipeStatusOf(cm.Y, r)
 			} else {
 				// Like Bash, the last command runs in a subshell too,
 				// so `cmd | read x` does not set x in the current shell.
@@ -808,6 +813,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				r3.pipeElem(ctx, cm.Y, pr, handed)
 				r3.exitSubshell()
 				r.exit = r3.exit
+				yStatus = pipeStatusOf(cm.Y, r3)
 				// Its background jobs are not the parent shell's,
 				// but keep waiting on any process substitutions it started.
 				// Forget those which finished, to not grow without bound.
@@ -820,6 +826,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				r.pipeProcSubsts = append(r.pipeProcSubsts, r3.pipeProcSubsts...)
 			}
 			wg.Wait()
+			r.pipeStatus = append(pipeStatusOf(cm.X, r2), yStatus...)
 			if r.opts[optPipeFail] && !r2.exit.ok() && r.exit.ok() {
 				r.exit = r2.exit
 			}
@@ -1086,7 +1093,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			if fp := (flagParser{remaining: []string{as.Name.Value}, plus: true}); !flagsDone && fp.more() {
 				for fp.more() {
 					switch flag := fp.flag(); flag {
-					case "-x", "-r":
+					case "-x", "-r", "-i", "-l", "-u", "+i", "+l", "+u", "+x":
 						modes = append(modes, flag)
 					case "-a", "-A", "-n":
 						valType = flag
@@ -1196,6 +1203,16 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 					vr.Exported = true
 				case "-r":
 					vr.ReadOnly = true
+				case "+x":
+					vr.Exported = false
+				case "-i", "+i":
+					vr.Integer = mode[0] == '-'
+				case "-l", "+l":
+					vr.Lower = mode[0] == '-'
+					vr.Upper = vr.Upper && !vr.Lower
+				case "-u", "+u":
+					vr.Upper = mode[0] == '-'
+					vr.Lower = vr.Lower && !vr.Upper
 				}
 			}
 			if err := r.setVarIn(name, vr, scope); err != nil {
@@ -1625,29 +1642,18 @@ func hdocNeedsNewline(rd *syntax.Redirect) bool {
 
 // redir applies a redirection, returning a hold on the file it opened, if any.
 func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, error) {
+	n, err := r.redirFD(rd)
+	if err != nil {
+		return nil, err
+	}
 	// Note that Hdoc is nil for an empty here-document.
 	if rd.Op == syntax.Hdoc || rd.Op == syntax.DashHdoc {
 		pr, err := r.hdocReader(rd)
 		if err != nil {
 			return nil, err
 		}
-		r.stdin = pr
+		r.setFD(n, pr, nil)
 		return r.hold(pr, pr), nil
-	}
-
-	orig := &r.stdout
-	if rd.N != nil {
-		switch rd.N.Value {
-		case "0":
-			// Note that the input redirects below always use stdin (0)
-			// because we don't support anything else right now.
-		case "1":
-			// The default for the output redirects below.
-		case "2":
-			orig = &r.stderr
-		default:
-			return nil, fmt.Errorf("unsupported redirect fd: %v", rd.N.Value)
-		}
 	}
 	arg := r.literal(rd.Word)
 	switch rd.Op {
@@ -1656,7 +1662,7 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, err
 		if err != nil {
 			return nil, err
 		}
-		r.stdin = pr
+		r.setFD(n, pr, nil)
 		// We write to the pipe in a new goroutine,
 		// as pipe writes may block once the buffer gets full.
 		go func() {
@@ -1666,28 +1672,12 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, err
 		}()
 		return r.hold(pr, pr), nil
 	case syntax.DplOut:
-		switch arg {
-		case "1":
-			*orig = r.stdout
-		case "2":
-			*orig = r.stderr
-		case "-":
-			*orig = io.Discard // closing the output writer
-		default:
-			return nil, fmt.Errorf("unhandled %v arg: %q", rd.Op, arg)
-		}
-		return nil, nil
-	case syntax.RdrIn, syntax.RdrOut, syntax.AppOut,
-		syntax.RdrAll, syntax.AppAll:
-		// done further below
+		return nil, r.dupFD(n, arg, false)
 	case syntax.DplIn:
-		switch arg {
-		case "-":
-			r.stdin = nil // closing the input file
-		default:
-			return nil, fmt.Errorf("unhandled %v arg: %q", rd.Op, arg)
-		}
-		return nil, nil
+		return nil, r.dupFD(n, arg, true)
+	case syntax.RdrIn, syntax.RdrOut, syntax.AppOut, syntax.RdrClob,
+		syntax.RdrAll, syntax.AppAll, syntax.RdrInOut:
+		// done further below
 	default:
 		return nil, fmt.Errorf("unhandled redirect op: %v", rd.Op)
 	}
@@ -1695,8 +1685,10 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, err
 	switch rd.Op {
 	case syntax.AppOut, syntax.AppAll:
 		mode = os.O_WRONLY | os.O_CREATE | os.O_APPEND
-	case syntax.RdrOut, syntax.RdrAll:
+	case syntax.RdrOut, syntax.RdrAll, syntax.RdrClob:
 		mode = os.O_WRONLY | os.O_CREATE | os.O_TRUNC
+	case syntax.RdrInOut:
+		mode = os.O_RDWR | os.O_CREATE
 	}
 	f, err := r.open(ctx, arg, mode, 0o666, false)
 	if err != nil {
@@ -1708,15 +1700,19 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, err
 		if err != nil {
 			return nil, err
 		}
-		r.stdin = stdin
+		r.setFD(n, stdin, nil)
 		return r.hold(f, stdin), nil
-	case syntax.RdrOut, syntax.AppOut:
-		*orig = f
+	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob:
+		r.setFD(n, nil, f)
+	case syntax.RdrInOut:
+		rd, err := newStdinFile(f)
+		if err != nil {
+			return nil, err
+		}
+		r.setFD(n, rd, f)
 	case syntax.RdrAll, syntax.AppAll:
 		r.stdout = f
 		r.stderr = f
-	default:
-		return nil, fmt.Errorf("unhandled redirect op: %v", rd.Op)
 	}
 	return r.hold(f, f), nil
 }
@@ -1766,6 +1762,8 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		r.Params = args[1:]
 		oldInFunc := r.inFunc
 		r.inFunc = true
+		r.funcStack = append(r.funcStack, name)
+		r.funcLines = append(r.funcLines, pos.Line())
 
 		// Functions run in a nested scope.
 		origEnv := r.writeEnv
@@ -1777,6 +1775,8 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 
 		r.Params = oldParams
 		r.inFunc = oldInFunc
+		r.funcStack = r.funcStack[:len(r.funcStack)-1]
+		r.funcLines = r.funcLines[:len(r.funcLines)-1]
 		r.callDepth--
 		r.exit.returning = false
 		return
@@ -1852,4 +1852,13 @@ func (r *Runner) lstat(ctx context.Context, name string) (fs.FileInfo, error) {
 func (r *Runner) access(ctx context.Context, name string, mode AccessMode) error {
 	path := absPath(r.Dir, name)
 	return r.accessHandler(r.handlerCtx(ctx, handlerKindAccess, todoPos), path, mode)
+}
+
+// pipeStatusOf returns the exit codes of a pipeline element which r ran:
+// all of them if it was a pipeline itself.
+func pipeStatusOf(st *syntax.Stmt, r *Runner) []int {
+	if b, ok := st.Cmd.(*syntax.BinaryCmd); ok && (b.Op == syntax.Pipe || b.Op == syntax.PipeAll) && len(r.pipeStatus) > 0 {
+		return slices.Clone(r.pipeStatus)
+	}
+	return []int{int(r.exit.code)}
 }

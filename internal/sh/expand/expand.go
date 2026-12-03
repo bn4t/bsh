@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unicode/utf8"
 
 	"github.com/bn4t/bsh/internal/sh/internal"
@@ -559,68 +560,101 @@ func formatInto(sb *strings.Builder, format string, args []string, ansiC bool) (
 				sb.WriteByte(c)
 			}
 		case len(fmts) > 0:
+			nextArg := func() string {
+				if len(args) == 0 {
+					return ""
+				}
+				arg := args[0]
+				args = args[1:]
+				return arg
+			}
 			switch c {
 			case '%':
 				sb.WriteByte('%')
 				fmts = nil
 			case 'c':
-				var b byte
-				if len(args) > 0 {
-					arg := ""
-					arg, args = args[0], args[1:]
-					if len(arg) > 0 {
-						b = arg[0]
-					}
-				}
-				sb.WriteByte(b)
+				// Like bash, an empty argument prints a NUL byte.
+				arg := nextArg() + "\x00"
+				fmts = append(fmts, 's')
+				fmt.Fprintf(sb, string(fmts), arg[:1])
 				fmts = nil
-			case '+', '-', ' ':
-				if len(fmts) > 1 {
+			case '+', '-', ' ', '#':
+				if strings.ContainsAny(string(fmts[1:]), "123456789.") {
+					// Flags must come before the width and precision.
 					return 0, false, fmt.Errorf("invalid format char: %c", c)
 				}
 				fmts = append(fmts, c)
-			case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9':
+			case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '.':
 				fmts = append(fmts, c)
-			case 's', 'b', 'd', 'i', 'u', 'o', 'x':
-				arg := ""
-				if len(args) > 0 {
-					arg, args = args[0], args[1:]
+			case '*':
+				// The width or precision comes from an argument.
+				n, _ := strconv.Atoi(strings.TrimSpace(nextArg()))
+				if n > internal.MaxExpandSize {
+					return 0, false, errTooLarge
 				}
+				fmts = strconv.AppendInt(fmts, int64(n), 10)
+			case '(':
+				// %(strftime)T formats a time: seconds since the epoch,
+				// or -1 (and empty) for now.
+				end := strings.Index(format[i:], ")T")
+				if end < 0 {
+					return 0, false, fmt.Errorf("invalid format char: %c", c)
+				}
+				layout := format[i+1 : i+end]
+				i += end + 1
+				arg := strings.TrimSpace(nextArg())
+				t := time.Now()
+				if n, err := strconv.ParseInt(arg, 0, 64); err == nil && n >= 0 {
+					t = time.Unix(n, 0)
+				}
+				fmts = append(fmts, 's')
+				fmt.Fprintf(sb, string(fmts), Strftime(layout, t))
+				fmts = nil
+			case 's', 'b', 'q', 'd', 'i', 'u', 'o', 'x', 'X', 'e', 'E', 'f', 'F', 'g', 'G':
+				arg := nextArg()
 				var farg any
-				if c == 'b' {
+				switch c {
+				case 'b':
 					// Passing in nil for args ensures that % format
 					// strings aren't processed; only escape sequences
 					// will be handled.
-					_, stop, err := formatInto(sb, arg, nil, false)
+					var sub strings.Builder
+					_, stop, err := formatInto(&sub, arg, nil, false)
 					if err != nil {
 						return 0, false, err
 					}
+					farg, c = sub.String(), 's'
 					if stop {
+						fmts = append(fmts, c)
+						fmt.Fprintf(sb, string(fmts), farg)
 						return initialArgs, true, nil
 					}
-				} else if c != 's' {
-					n, _ := strconv.ParseInt(arg, 0, 0)
+				case 's':
+					farg = arg
+				case 'q':
+					farg, c = ShellQuote(arg), 's'
+				case 'e', 'E', 'f', 'F', 'g', 'G':
+					f, _ := strconv.ParseFloat(strings.TrimSpace(arg), 64)
+					farg = f
+				default:
+					n := parsePrintfInt(arg)
 					if c == 'i' || c == 'd' {
-						farg = int(n)
+						farg = n
 					} else {
-						farg = uint(n)
+						farg = uint64(n)
 					}
 					if c == 'i' || c == 'u' {
 						c = 'd'
 					}
-				} else {
-					farg = arg
 				}
-				if farg != nil {
-					// Go's fmt prints an error for widths over about ten million;
-					// fail properly on those over the limit.
-					width, _ := strconv.Atoi(strings.TrimLeft(string(fmts[1:]), "+- "))
-					if width > internal.MaxExpandSize {
-						return 0, false, errTooLarge
-					}
-					fmts = append(fmts, c)
-					fmt.Fprintf(sb, string(fmts), farg)
+				// Go's fmt prints an error for widths over about ten million;
+				// fail properly on those over the limit.
+				width, _ := strconv.Atoi(strings.TrimLeft(string(fmts[1:]), "+- #0"))
+				if width > internal.MaxExpandSize {
+					return 0, false, errTooLarge
 				}
+				fmts = append(fmts, c)
+				fmt.Fprintf(sb, string(fmts), farg)
 				fmts = nil
 				// A format can repeat a large argument or width many times.
 				if sb.Len() > internal.MaxExpandSize {
@@ -1418,8 +1452,12 @@ func (e *expander) expandUser(field string, moreFields, assign bool) (prefix, re
 // compilePattern compiles a shell pattern into a regular expression,
 // or returns nil if it cannot. An anchor of '#' or '%' anchors the
 // pattern at the start or end of the string.
-func compilePattern(pat string, anchor byte) *regexp.Regexp {
-	expr, err := pattern.Regexp(pat, 0)
+func compilePattern(pat string, anchor byte, extGlob bool) *regexp.Regexp {
+	var mode pattern.Mode
+	if extGlob {
+		mode |= pattern.ExtendedOperators
+	}
+	expr, err := pattern.Regexp(pat, mode)
 	if err != nil {
 		return nil
 	}
@@ -1767,4 +1805,154 @@ func ReadFields(cfg *Config, s string, n int, raw bool) []string {
 		}
 	}
 	return append(fields, text(chars))
+}
+
+// parsePrintfInt parses a printf numeric argument like bash: decimal, octal
+// with a leading 0, hex with 0x, or the character code of a leading quote.
+func parsePrintfInt(arg string) int64 {
+	arg = strings.TrimSpace(arg)
+	if len(arg) >= 2 && (arg[0] == '\'' || arg[0] == '"') {
+		r, _ := utf8.DecodeRuneInString(arg[1:])
+		return int64(r)
+	}
+	n, err := strconv.ParseInt(arg, 0, 64)
+	if err != nil {
+		if u, err := strconv.ParseUint(arg, 0, 64); err == nil {
+			return int64(u)
+		}
+	}
+	return n
+}
+
+// ShellQuote quotes s for reuse as shell input, the way bash's printf %q
+// does: backslashes before special characters, or $'...' if s has control
+// characters.
+func ShellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			var b strings.Builder
+			b.WriteString("$'")
+			for i := 0; i < len(s); i++ {
+				switch c := s[i]; c {
+				case '\n':
+					b.WriteString(`\n`)
+				case '\t':
+					b.WriteString(`\t`)
+				case '\r':
+					b.WriteString(`\r`)
+				case 0x1b:
+					b.WriteString(`\E`)
+				case '\'', '\\':
+					b.WriteByte('\\')
+					b.WriteByte(c)
+				default:
+					if c < 0x20 || c == 0x7f {
+						fmt.Fprintf(&b, `\%03o`, c)
+					} else {
+						b.WriteByte(c)
+					}
+				}
+			}
+			b.WriteString("'")
+			return b.String()
+		}
+	}
+	var b strings.Builder
+	for i, r := range s {
+		switch {
+		case strings.ContainsRune(" \t'\"\\|&;()<>!{}*[]?^$`,", r),
+			i == 0 && (r == '~' || r == '#'):
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}
+
+// Strftime formats t like C's strftime.
+func Strftime(layout string, t time.Time) string {
+	var b strings.Builder
+	for i := 0; i < len(layout); i++ {
+		c := layout[i]
+		if c != '%' || i+1 >= len(layout) {
+			b.WriteByte(c)
+			continue
+		}
+		i++
+		switch layout[i] {
+		case 'a':
+			b.WriteString(t.Format("Mon"))
+		case 'A':
+			b.WriteString(t.Format("Monday"))
+		case 'b', 'h':
+			b.WriteString(t.Format("Jan"))
+		case 'B':
+			b.WriteString(t.Format("January"))
+		case 'c':
+			b.WriteString(t.Format("Mon Jan _2 15:04:05 2006"))
+		case 'C':
+			fmt.Fprintf(&b, "%02d", t.Year()/100)
+		case 'd':
+			fmt.Fprintf(&b, "%02d", t.Day())
+		case 'D':
+			b.WriteString(t.Format("01/02/06"))
+		case 'e':
+			fmt.Fprintf(&b, "%2d", t.Day())
+		case 'F':
+			b.WriteString(t.Format("2006-01-02"))
+		case 'H':
+			fmt.Fprintf(&b, "%02d", t.Hour())
+		case 'I':
+			fmt.Fprintf(&b, "%02d", (t.Hour()+11)%12+1)
+		case 'j':
+			fmt.Fprintf(&b, "%03d", t.YearDay())
+		case 'k':
+			fmt.Fprintf(&b, "%2d", t.Hour())
+		case 'l':
+			fmt.Fprintf(&b, "%2d", (t.Hour()+11)%12+1)
+		case 'm':
+			fmt.Fprintf(&b, "%02d", int(t.Month()))
+		case 'M':
+			fmt.Fprintf(&b, "%02d", t.Minute())
+		case 'n':
+			b.WriteByte('\n')
+		case 'p':
+			b.WriteString(t.Format("PM"))
+		case 'r':
+			b.WriteString(t.Format("03:04:05 PM"))
+		case 'R':
+			b.WriteString(t.Format("15:04"))
+		case 's':
+			fmt.Fprintf(&b, "%d", t.Unix())
+		case 'S':
+			fmt.Fprintf(&b, "%02d", t.Second())
+		case 't':
+			b.WriteByte('\t')
+		case 'T', 'X':
+			b.WriteString(t.Format("15:04:05"))
+		case 'u':
+			fmt.Fprintf(&b, "%d", (int(t.Weekday())+6)%7+1)
+		case 'w':
+			fmt.Fprintf(&b, "%d", int(t.Weekday()))
+		case 'x':
+			b.WriteString(t.Format("01/02/06"))
+		case 'y':
+			fmt.Fprintf(&b, "%02d", t.Year()%100)
+		case 'Y':
+			fmt.Fprintf(&b, "%d", t.Year())
+		case 'z':
+			b.WriteString(t.Format("-0700"))
+		case 'Z':
+			b.WriteString(t.Format("MST"))
+		case '%':
+			b.WriteByte('%')
+		default:
+			b.WriteByte('%')
+			b.WriteByte(layout[i])
+		}
+	}
+	return b.String()
 }

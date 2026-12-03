@@ -490,10 +490,13 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 	return str, nil
 }
 
-func removePattern(str, pat string, fromEnd, shortest bool) string {
+func removePattern(str, pat string, fromEnd, shortest, extGlob bool) string {
 	var mode pattern.Mode
 	if shortest {
 		mode |= pattern.Shortest
+	}
+	if extGlob {
+		mode |= pattern.ExtendedOperators
 	}
 	expr, err := pattern.Regexp(pat, mode)
 	if err != nil {
@@ -728,7 +731,7 @@ func (e *expander) replaceElems(repl *syntax.Replace, elems []string) ([]string,
 	if err != nil {
 		return nil, err
 	}
-	rx := compilePattern(orig, anchor)
+	rx := compilePattern(orig, anchor, e.ExtGlob)
 	if rx == nil {
 		return elems, nil
 	}
@@ -780,7 +783,7 @@ func (e *expander) removePatternElems(op syntax.ParExpOperator, arg string, elem
 	small := op == syntax.RemSmallPrefix || op == syntax.RemSmallSuffix
 	out := make([]string, len(elems))
 	for i, elem := range elems {
-		out[i] = removePattern(elem, arg, suffix, small)
+		out[i] = removePattern(elem, arg, suffix, small, e.ExtGlob)
 	}
 	return out
 }
@@ -813,7 +816,7 @@ func (e *expander) caseConvElems(op syntax.ParExpOperator, arg string, elems []s
 	all := op == syntax.UpperAll || op == syntax.LowerAll
 
 	// empty string means '?'; nothing to do there
-	rx := compilePattern(arg, 0)
+	rx := compilePattern(arg, 0, e.ExtGlob)
 	if rx == nil {
 		return elems, nil
 	}

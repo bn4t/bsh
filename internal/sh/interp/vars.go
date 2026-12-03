@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/internal"
@@ -348,6 +349,35 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getpid())
 	case "PPID":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getppid())
+	case "BASHPID":
+		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getpid())
+	case "PIPESTATUS":
+		vr.Kind = expand.Indexed
+		for _, code := range r.pipeStatus {
+			vr.List = append(vr.List, strconv.Itoa(code))
+		}
+		if vr.List == nil {
+			vr.List = []string{strconv.Itoa(int(r.lastExit.code))}
+		}
+	case "FUNCNAME":
+		if len(r.funcStack) > 0 {
+			vr.Kind, vr.List = expand.Indexed, slices.Clone(r.funcStack)
+			slices.Reverse(vr.List)
+			if r.filename != "" && r.filename != "bsh" {
+				vr.List = append(vr.List, "main") // like bash, in scripts
+			}
+		}
+	case "SECONDS":
+		base := r.secondsBase
+		if base.IsZero() {
+			base = shellStart
+		}
+		vr.Kind, vr.Str = expand.String, strconv.Itoa(int(time.Since(base).Seconds()))
+	case "EPOCHSECONDS":
+		vr.Kind, vr.Str = expand.String, strconv.FormatInt(time.Now().Unix(), 10)
+	case "EPOCHREALTIME":
+		now := time.Now()
+		vr.Kind, vr.Str = expand.String, fmt.Sprintf("%d.%06d", now.Unix(), now.Nanosecond()/1000)
 	case "RANDOM": // not for cryptographic use
 		// Without a seed we use the global generator, which is seeded randomly
 		// and also uses ChaCha8. Note that [Runner.subshell] does not copy the
@@ -391,7 +421,52 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 	if vr := r.writeEnv.Get(name); vr.Declared() {
 		return vr
 	}
-	return expand.Variable{}
+	return shellInfoVar(name)
+}
+
+// shellStart is when the shell started, for SECONDS.
+var shellStart = time.Now()
+
+// BashVersion is the version of bash which bsh aims to be compatible with,
+// reported in BASH_VERSION so that scripts checking for bash features work.
+var BashVersion = [...]string{"5", "2", "0", "1", "release"}
+
+// shellInfoVar returns the variables bash sets to describe itself and the
+// system, unless they were assigned.
+func shellInfoVar(name string) expand.Variable {
+	var vr expand.Variable
+	switch name {
+	case "BASH_VERSION":
+		v := BashVersion
+		vr.Kind, vr.Str = expand.String, v[0]+"."+v[1]+"."+v[2]+"("+v[3]+")-"+v[4]
+	case "BASH_VERSINFO":
+		vr.Kind, vr.List = expand.Indexed, append(BashVersion[:], runtime.GOARCH+"-"+runtime.GOOS)
+	case "BASH":
+		if exe, err := os.Executable(); err == nil {
+			vr.Kind, vr.Str = expand.String, exe
+		}
+	case "OSTYPE":
+		vr.Kind, vr.Str = expand.String, runtime.GOOS
+		if runtime.GOOS == "linux" {
+			vr.Str = "linux-gnu"
+		}
+	case "HOSTTYPE":
+		vr.Kind, vr.Str = expand.String, map[string]string{"amd64": "x86_64", "arm64": "aarch64", "386": "i686"}[runtime.GOARCH]
+		if vr.Str == "" {
+			vr.Str = runtime.GOARCH
+		}
+	case "MACHTYPE":
+		vr = shellInfoVar("HOSTTYPE")
+		vr.Str += "-" + runtime.GOOS
+	case "HOSTNAME":
+		if h, err := os.Hostname(); err == nil {
+			vr.Kind, vr.Str = expand.String, h
+		}
+	}
+	if vr.Kind != expand.Unknown {
+		vr.Set = true
+	}
+	return vr
 }
 
 func (r *Runner) envGet(name string) string {
@@ -521,6 +596,12 @@ func (r *Runner) setVarIn(name string, vr expand.Variable, scope declScope) erro
 	if r.opts[optAllExport] {
 		vr.Exported = true
 	}
+	if vr.Integer || vr.Lower || vr.Upper {
+		var err error
+		if vr, err = r.applyAttrs(vr); err != nil {
+			return err
+		}
+	}
 	// An array is bounded like the fields of an expansion, as it can
 	// outgrow them via a+=(...). Strings are checked where they are built.
 	if len(vr.List) > internal.MaxExpandFields || len(vr.Map) > internal.MaxExpandFields {
@@ -537,6 +618,11 @@ func (r *Runner) setVarIn(name string, vr expand.Variable, scope declScope) erro
 	}
 	if err != nil {
 		return err
+	}
+	if name == "SECONDS" && vr.Kind == expand.String {
+		// Assigning to SECONDS sets the count it continues from.
+		n, _ := strconv.Atoi(vr.Str)
+		r.secondsBase = time.Now().Add(-time.Duration(n) * time.Second)
 	}
 	if name == "RANDOM" && vr.Kind == expand.String {
 		// Assigning to RANDOM seeds its generator; the stored value is never
@@ -763,7 +849,11 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 		prev.List, prev.Indexes = list, indexes
 	default:
 		if as.Append && prev.Kind == expand.String {
-			str = prev.Str + str
+			if prev.Integer {
+				str = "(" + prev.Str + ")+(" + str + ")" // evaluated by setVarIn
+			} else {
+				str = prev.Str + str
+			}
 		}
 		prev.Kind, prev.Str = expand.String, str
 	}
@@ -876,4 +966,55 @@ func (r *Runner) assignArray(name string, prev expand.Variable, as *syntax.Assig
 	prev.List, prev.Indexes = list, indexes
 	prev.Set = true
 	return prev, nil
+}
+
+// applyAttrs transforms a value being assigned as its attributes say:
+// declare -i evaluates it as arithmetic, -l and -u change its case.
+func (r *Runner) applyAttrs(vr expand.Variable) (expand.Variable, error) {
+	conv := func(s string) (string, error) {
+		switch {
+		case vr.Integer:
+			if strings.TrimSpace(s) == "" {
+				return "0", nil
+			}
+			expr, err := syntax.NewParser().Arithmetic(strings.NewReader(s))
+			if err != nil {
+				return "", err
+			}
+			n, err := expand.Arithm(r.ecfg, expr)
+			if err != nil {
+				return "", err
+			}
+			return strconv.Itoa(n), nil
+		case vr.Lower:
+			return strings.ToLower(s), nil
+		case vr.Upper:
+			return strings.ToUpper(s), nil
+		}
+		return s, nil
+	}
+	var err error
+	switch vr.Kind {
+	case expand.String:
+		if vr.IsSet() {
+			vr.Str, err = conv(vr.Str)
+		}
+	case expand.Indexed:
+		list := slices.Clone(vr.List)
+		for i := range list {
+			if list[i], err = conv(list[i]); err != nil {
+				break
+			}
+		}
+		vr.List = list
+	case expand.Associative:
+		m := make(map[string]string, len(vr.Map))
+		for k, v := range vr.Map {
+			if m[k], err = conv(v); err != nil {
+				break
+			}
+		}
+		vr.Map = m
+	}
+	return vr, err
 }

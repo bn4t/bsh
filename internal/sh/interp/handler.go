@@ -186,6 +186,12 @@ func DefaultExecHandler(killTimeout time.Duration) ExecHandlerFunc {
 		if g := jobGroupFrom(ctx); g != nil && hc.runner.jc != nil {
 			return runJobProcess(ctx, g, hc, killTimeout, path, args)
 		}
+		extra, extraStarted, extraDone, err := hc.runner.extraFiles()
+		if err != nil {
+			return err
+		}
+		defer extraDone()
+		defer extraStarted()
 		newCmd := func() *exec.Cmd {
 			cmd := exec.CommandContext(ctx, path)
 			cmd.Args = args
@@ -194,6 +200,7 @@ func DefaultExecHandler(killTimeout time.Duration) ExecHandlerFunc {
 			cmd.Stdin = hc.Stdin
 			cmd.Stdout = hc.Stdout
 			cmd.Stderr = hc.Stderr
+			cmd.ExtraFiles = extra
 			if killTimeout > 0 && runtime.GOOS != "windows" {
 				// On cancellation, send an interrupt signal first, and let
 				// WaitDelay escalate to a kill signal if the process does not

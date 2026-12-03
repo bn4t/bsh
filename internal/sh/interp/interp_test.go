@@ -2010,20 +2010,45 @@ read -r l <err; echo "$l"`,
 	// redirects
 	{
 		"echo foo >&5",
-		"unhandled >& arg: \"5\"\nexit status 1 #JUSTERR",
+		"5: bad file descriptor\nexit status 1 #JUSTERR",
 	},
 	{
 		"echo foo 5>a",
-		"unsupported redirect fd: 5\nexit status 1 #IGNORE",
+		"foo\n",
 	},
 	{
 		"echo foo >|a",
-		"unhandled redirect op: >|\nexit status 1 #IGNORE",
+		"",
 	},
 	{
 		"echo foo >a; read -r line <>a",
-		"unhandled redirect op: <>\nexit status 1 #IGNORE",
+		"",
 	},
+	// bsh: descriptors 3 and up
+	{"exec 3>&1; echo to3 >&3; exec 3>&-", "to3\n"},
+	{"exec {fd}>/dev/null; echo $fd; echo hidden >&$fd", "10\n"},
+	{"exec {a}>/dev/null {b}>/dev/null; echo $a $b; exec {a}>&-; exec {c}>/dev/null; echo $c", "10 11\n10\n"},
+	{"x=$( { echo inner >&3; } 3>&1 ); echo \"[$x]\"", "[inner]\n"},
+	{"exec 5< <(printf 'l1\\nl2\\n'); read -u 5 x; read -u 5 y; echo $x $y", "l1 l2\n"},
+	{"exec 7>&1; sh -c 'echo child7 >&7'", "child7\n"},
+	{"read -u 9 x", "read: 9: invalid file descriptor: Bad file descriptor\nexit status 1 #JUSTERR"},
+	{"read -t 0.1 x < <(sleep 1); echo $?", "142\n"},
+	// bsh: printf additions
+	{"printf -v x '%05d' 42; echo $x", "00042\n"},
+	{"printf '%q %q %q\\n' 'a b$' '' \"it's\"", "a\\ b\\$ '' it\\'s\n"},
+	{"printf '%.3f|%-4s|%X|%*d\\n' 3.14159 ab 255 4 7", "3.142|ab  |FF|   7\n"},
+	{"printf '%(%Y)T\\n' 0", "1970\n"},
+	// bsh: variables
+	{"true | false | (exit 3); echo ${PIPESTATUS[@]}", "0 1 3\n"},
+	{"f() { g; }; g() { echo ${FUNCNAME[@]}; }; f", "g f\n"},
+	{"SECONDS=100; echo $SECONDS", "100\n"},
+	{"[[ $BASH_VERSION == 5.* ]] && echo ok", "ok\n"},
+	// bsh: declare attributes
+	{"declare -i n=5; n+=2; n+=3*2; echo $n", "13\n"},
+	{"declare -l l=ABC; declare -u u=abc; echo $l $u", "abc ABC\n"},
+	{"shopt -s extglob; x=foo.txt.txt; echo ${x%%+(.txt)}", "foo\n"},
+	// bsh: wait -n
+	{"sleep 0.2 & (exit 3) & wait -n; echo $?", "3\n"},
 	{
 		"echo foo >&1 | sed 's/o/a/g'",
 		"faa\n",
@@ -5377,11 +5402,11 @@ echo "${m[k]}"; declare -p a || echo unset`,
 	},
 	{
 		"read -p 'Display me as a prompt. Continue? (y/n) ' choice <<< 'y'; echo $choice",
-		"Display me as a prompt. Continue? (y/n) y\n #IGNORE bash requires a terminal",
+		"y\n",
 	},
 	{
 		"read -r -p 'Prompt and raw flag together: ' a <<< '\\a\\b\\c'; echo $a",
-		"Prompt and raw flag together: \\a\\b\\c\n #IGNORE bash requires a terminal",
+		"\\a\\b\\c\n",
 	},
 
 	// read -s

@@ -357,6 +357,14 @@ func runJobProcess(ctx context.Context, g *jobGroup, hc HandlerContext, killTime
 		fmt.Fprintln(hc.Stderr, err)
 		return ExitStatus(126)
 	}
+	extra, extraStarted, extraDone, err := hc.runner.extraFiles()
+	if err != nil {
+		closeFiles()
+		fmt.Fprintln(hc.Stderr, err)
+		return ExitStatus(126)
+	}
+	defer extraDone()
+	files = append(files, extra...)
 	env := execEnv(hc.Env)
 	var proc *jobProc
 	err = nil
@@ -368,6 +376,7 @@ func runJobProcess(ctx context.Context, g *jobGroup, hc HandlerContext, killTime
 		time.Sleep(delay) // see DefaultExecHandler
 	}
 	closeFiles() // the child has its own copies
+	extraStarted()
 	if err != nil {
 		copiers.Wait()
 		if isENOEXEC(err) {

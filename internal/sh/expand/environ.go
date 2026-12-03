@@ -101,6 +101,13 @@ type Variable struct {
 	Exported bool
 	ReadOnly bool
 
+	// Attributes set by declare -i, -l and -u, applied when the variable
+	// is assigned: its value is evaluated as arithmetic, or its letters are
+	// made lowercase or uppercase.
+	Integer bool
+	Lower   bool
+	Upper   bool
+
 	// Kind defines which of the value fields below should be used.
 	Kind ValueKind
 
@@ -142,8 +149,17 @@ func (v Variable) Flags() string {
 	case NameRef:
 		flags = append(flags, 'n')
 	}
+	if v.Integer {
+		flags = append(flags, 'i')
+	}
+	if v.Lower {
+		flags = append(flags, 'l')
+	}
 	if v.ReadOnly {
 		flags = append(flags, 'r')
+	}
+	if v.Upper {
+		flags = append(flags, 'u')
 	}
 	if v.Exported {
 		flags = append(flags, 'x')

@@ -389,7 +389,24 @@ dispatch:
 		if len(args) == 0 {
 			return failf(2, "usage: printf format [arguments]\n")
 		}
+		toVar := ""
+		if args[0] == "-v" {
+			if len(args) < 3 {
+				return failf(2, "usage: printf [-v var] format [arguments]\n")
+			}
+			toVar, args = args[1], args[2:]
+			if !syntax.ValidName(strings.SplitN(toVar, "[", 2)[0]) {
+				return failf(2, "printf: `%s': not a valid identifier\n", toVar)
+			}
+		}
+		if len(args) > 0 && args[0] == "--" {
+			args = args[1:]
+		}
+		if len(args) == 0 {
+			return failf(2, "usage: printf [-v var] format [arguments]\n")
+		}
 		format, args := args[0], args[1:]
+		var result strings.Builder
 		for {
 			s, n, err := expand.Format(r.ecfg, format, args)
 			if _, ok := errors.AsType[internal.FatalError](err); ok {
@@ -397,11 +414,18 @@ dispatch:
 			} else if err != nil {
 				return failf(1, "%v\n", err)
 			}
-			r.out(s)
+			if toVar != "" {
+				result.WriteString(s)
+			} else {
+				r.out(s)
+			}
 			args = args[n:]
 			if n == 0 || len(args) == 0 {
 				break
 			}
+		}
+		if toVar != "" {
+			r.setVarString(toVar, result.String())
 		}
 	case "break", "continue":
 		if !r.inLoop {
@@ -466,13 +490,25 @@ dispatch:
 		exit.code = r.changeDir(ctx, "cd", path)
 	case "wait":
 		fp := flagParser{remaining: args}
+		next, pidVar := false, ""
 		for fp.more() {
 			switch flag := fp.flag(); flag {
-			case "-n", "-p":
-				return failf(2, "wait: unsupported option %q\n", flag)
+			case "-n":
+				next = true
+			case "-f":
+				// Waiting for a job to finish rather than change state is
+				// all wait does.
+			case "-p":
+				if pidVar = fp.value(); pidVar == "" {
+					return failf(2, "wait: -p: option requires an argument\n")
+				}
 			default:
 				return failf(2, "wait: invalid option %q\n", flag)
 			}
+		}
+		args = fp.args()
+		if next || pidVar != "" {
+			return r.waitNext(ctx, args, next, pidVar)
 		}
 		if len(args) == 0 {
 			// Note that "wait" without arguments always returns exit status zero.
@@ -831,9 +867,34 @@ dispatch:
 		readArray := false
 		delim := int('\n')
 		nchars := -1
+		readFD := -1
+		var timeout time.Duration
 		fp := flagParser{remaining: args}
 		for fp.more() {
 			switch flag := fp.flag(); flag {
+			case "-u", "-t":
+				value, ok := fp.optValue()
+				if !ok {
+					return failf(2, "read: %s: option requires an argument\n", flag)
+				}
+				if flag == "-u" {
+					n, err := strconv.Atoi(value)
+					if err != nil || n < 0 {
+						return failf(1, "read: %s: invalid file descriptor specification\n", value)
+					}
+					readFD = n
+				} else {
+					secs, err := strconv.ParseFloat(value, 64)
+					if err != nil || secs < 0 {
+						return failf(1, "read: %s: invalid timeout specification\n", value)
+					}
+					timeout = time.Duration(secs * float64(time.Second))
+					if timeout == 0 {
+						timeout = time.Nanosecond // just check for input
+					}
+				}
+			case "-e":
+				// Line editing; reading from a terminal works anyway.
 			case "-s":
 				silent = true
 			case "-r":
@@ -878,8 +939,25 @@ dispatch:
 			}
 		}
 
+		if readFD >= 0 {
+			rd, _, ok := r.getFD(readFD)
+			if !ok || rd == nil {
+				return failf(1, "read: %d: invalid file descriptor: Bad file descriptor\n", readFD)
+			}
+			oldIn := r.stdin
+			r.stdin = rd
+			defer func() { r.stdin = oldIn }()
+		}
 		if prompt != "" {
-			r.out(prompt)
+			if _, terminal := stdinTerminal(r.stdin); terminal {
+				r.errf("%s", prompt) // like bash, only when reading a terminal
+			}
+		}
+		readCtx := ctx
+		if timeout > 0 {
+			var cancel context.CancelFunc
+			readCtx, cancel = context.WithTimeout(ctx, timeout)
+			defer cancel()
 		}
 
 		var line []byte
@@ -894,11 +972,12 @@ dispatch:
 			// TODO: support -d, -n, and -N here too.
 			line, err = term.ReadPassword(fd)
 		} else {
-			line, err = r.readLine(ctx, raw, delim, nchars)
+			line, err = r.readLine(readCtx, raw, delim, nchars)
 		}
 		if err == errReadTooLarge {
 			return fatal(err)
 		}
+		timedOut := timeout > 0 && readCtx.Err() != nil && ctx.Err() == nil
 		var values []string
 		if delim < 0 || (len(args) == 0 && !readArray) {
 			// Bare "read" and "read -N" assign the whole input without any
@@ -951,6 +1030,10 @@ dispatch:
 
 		// We can get data back from readLine and an error at the same time, so
 		// check err after we process the data.
+		if timedOut {
+			exit.code = 142 // like bash: 128 + SIGALRM
+			return exit
+		}
 		if err != nil {
 			exit.code = 1
 			return exit
@@ -1224,6 +1307,10 @@ dispatch:
 		arrayName, _ = r.resolveName(arrayName)
 		checkVar(r.setVar(arrayName, vr))
 
+	case "caller":
+		return r.callerBuiltin(args)
+	case "ulimit":
+		return r.ulimitBuiltin(args)
 	default:
 		return failf(2, "%s: unsupported builtin\n", name)
 	}

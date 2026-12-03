@@ -179,6 +179,11 @@ type Runner struct {
 
 	inLoop       bool
 	inFunc       bool
+	funcStack    []string  // names of the functions being called, innermost last
+	fds          map[int]extraFD // descriptors 3 and up; copied on write
+	funcLines    []uint    // the lines they were called from, for caller
+	pipeStatus   []int     // exit codes of the last pipeline, for PIPESTATUS
+	secondsBase  time.Time // when SECONDS was zero; zero means shell start
 	inSource     bool
 	handlingTrap bool // whether we're currently in a trap callback
 
@@ -1559,6 +1564,11 @@ func (r *Runner) subshell(background bool) *Runner {
 		stderr:               r.stderr,
 		filename:             r.filename,
 		inFunc:               r.inFunc,
+		funcStack:            slices.Clip(r.funcStack),
+		fds:                  r.fds,
+		funcLines:            slices.Clip(r.funcLines),
+		pipeStatus:           slices.Clone(r.pipeStatus),
+		secondsBase:          r.secondsBase,
 		inSource:             r.inSource,
 		opts:                 r.opts,
 		usedNew:              r.usedNew,
