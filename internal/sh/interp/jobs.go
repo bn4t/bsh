@@ -525,3 +525,18 @@ func (r *Runner) HangupJobs() {
 		}
 	}
 }
+
+// JobInfo describes a job, for completion.
+type JobInfo struct {
+	Num  int
+	Text string
+}
+
+// Jobs lists the current jobs.
+func (r *Runner) Jobs() []JobInfo {
+	var out []JobInfo
+	for _, bg := range r.jobList() {
+		out = append(out, JobInfo{Num: bg.num, Text: jobText(bg)})
+	}
+	return out
+}

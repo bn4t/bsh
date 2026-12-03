@@ -3,8 +3,10 @@ package shell
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -230,5 +232,94 @@ func TestExpandHistoryLeavesShellSyntax(t *testing.T) {
 		if got, changed, err := sh.expandHistory(line); changed || err != nil || got != line {
 			t.Errorf("expandHistory(%q) = %q, %v, %v", line, got, changed, err)
 		}
+	}
+}
+
+func TestCompleteArgs(t *testing.T) {
+	sh := newTestShell(t)
+	dir := t.TempDir()
+	sh.runner.Dir = dir
+	mk := "build: main.go\n\tgo build\nbuild-all:\n\t:\nVAR := x\n.PHONY: build\ntest:\n"
+	if err := os.WriteFile(filepath.Join(dir, "Makefile"), []byte(mk), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	values := func(line string) []string {
+		var out []string
+		for _, c := range sh.complete(line, len([]rune(line))).Candidates {
+			out = append(out, c.Value)
+		}
+		return out
+	}
+	if got := values("make bu"); !slices.Equal(got, []string{"build", "build-all"}) {
+		t.Errorf("make targets = %q", got)
+	}
+	if got := values("git sta"); !slices.Equal(got, []string{"stash", "status"}) {
+		t.Errorf("git subcommands = %q", got)
+	}
+	if got := values("git stash p"); !slices.Equal(got, []string{"pop", "push"}) {
+		t.Errorf("git stash = %q", got)
+	}
+	if got := values("sudo mak"); !slices.Contains(got, "make") {
+		t.Errorf("sudo command completion = %q", got)
+	}
+	if got := values("export HOM"); !slices.Contains(got, "HOME") {
+		t.Errorf("export completion = %q", got)
+	}
+	if _, err := exec.LookPath("git"); err == nil {
+		run := func(args ...string) {
+			cmd := exec.Command("git", args...)
+			cmd.Dir = dir
+			cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@t", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@t")
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		run("init", "-q", "-b", "main")
+		run("commit", "-q", "--allow-empty", "-m", "x")
+		run("branch", "feature/x")
+		if got := values("git switch fe"); !slices.Equal(got, []string{"feature/x"}) {
+			t.Errorf("git branches = %q", got)
+		}
+	}
+}
+
+func TestCompleteSpecs(t *testing.T) {
+	sh := newTestShell(t)
+	status := sh.RunString(`
+_deploy() {
+	local cur=${COMP_WORDS[COMP_CWORD]}
+	if [[ $COMP_CWORD == 1 ]]; then
+		COMPREPLY=($(compgen -W "staging production" -- "$cur"))
+	else
+		COMPREPLY=("$3-arg" "${COMP_WORDS[0]}")
+	fi
+}
+complete -F _deploy deploy
+complete -W "start stop status" -o nospace svc
+false`)
+	if status != 1 {
+		t.Fatalf("status = %d", status)
+	}
+	values := func(line string) []string {
+		var out []string
+		for _, c := range sh.complete(line, len([]rune(line))).Candidates {
+			out = append(out, c.Value+c.Suffix)
+		}
+		return out
+	}
+	if got := values("deploy st"); !slices.Equal(got, []string{"staging "}) {
+		t.Errorf("-F completion = %q", got)
+	}
+	if got := values("deploy staging x"); !slices.Equal(got, []string{"deploy ", "staging-arg "}) {
+		t.Errorf("-F completion args = %q", got)
+	}
+	if got := values("svc st"); !slices.Equal(got, []string{"start", "status", "stop"}) {
+		t.Errorf("-W completion = %q", got)
+	}
+	if sh.runner.Vars["COMP_WORDS"].IsSet() {
+		t.Error("COMP_WORDS left set")
+	}
+	if status := sh.RunString(`[[ $? == 1 ]]`); status != 0 {
+		t.Error("completion changed $?")
 	}
 }

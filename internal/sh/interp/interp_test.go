@@ -239,7 +239,7 @@ var runTests = []runTest{
 	// a builtin we recognize but do not implement is starred, so that help is
 	// an honest statement of what this shell can do
 	{"help -s ulimit", "ulimit: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]\n"},
-	{"help ulimit", "ulimit: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]\n    Modify or display shell resource limits.\n    (recognized by this shell but not implemented)\n\n #IGNORE bash implements ulimit"},
+	{"help ulimit", "ulimit: ulimit [-SHabcdefiklmnpqrstuvxPRT] [limit]\n    Modify or display shell resource limits.\n\n #IGNORE bash prints the full help"},
 
 	// times
 	{"times", "0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n #IGNORE we report zeros; bash reports real CPU time"},

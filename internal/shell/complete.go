@@ -16,12 +16,13 @@ import (
 
 // wordAt describes the shell word being completed.
 type wordAt struct {
-	start   int    // rune offset of the word in the line
-	raw     string // the word as typed, up to the cursor
-	text    string // the word with quotes and escapes removed
-	quote   rune   // open quote character, if the word is inside one
-	cmdPos  bool   // the word is in command position
-	command string // the command this word is an argument of
+	start   int      // rune offset of the word in the line
+	raw     string   // the word as typed, up to the cursor
+	text    string   // the word with quotes and escapes removed
+	quote   rune     // open quote character, if the word is inside one
+	cmdPos  bool     // the word is in command position
+	command string   // the command this word is an argument of
+	args    []string // the command's arguments before this word
 }
 
 // currentWord finds the word that ends at the cursor.
@@ -29,6 +30,7 @@ func currentWord(rs []rune) wordAt {
 	w := wordAt{cmdPos: true}
 	cmdPos, afterRedirect := true, false
 	command := ""
+	var args []string
 	i := 0
 	for i < len(rs) {
 		c := rs[i]
@@ -46,7 +48,7 @@ func currentWord(rs []rune) wordAt {
 			if strings.ContainsAny(string(rs[i:j]), "<>") {
 				afterRedirect = true
 			} else {
-				cmdPos, command = true, ""
+				cmdPos, command, args = true, "", nil
 			}
 			i = j
 		default:
@@ -57,6 +59,7 @@ func currentWord(rs []rune) wordAt {
 				w.raw = string(rs[i:])
 				w.cmdPos = cmdPos && !afterRedirect
 				w.command = command
+				w.args = args
 				w.text, w.quote = unquotePartial(w.raw)
 				return w
 			}
@@ -69,6 +72,9 @@ func currentWord(rs []rune) wordAt {
 			case cmdPos && isAssignment(word):
 			case cmdPos:
 				cmdPos, command = false, word
+			default:
+				text, _ := unquotePartial(word)
+				args = append(args, text)
 			}
 			i = j
 		}
@@ -77,6 +83,7 @@ func currentWord(rs []rune) wordAt {
 	w.start = len(rs)
 	w.cmdPos = cmdPos && !afterRedirect
 	w.command = command
+	w.args = args
 	return w
 }
 
@@ -136,6 +143,14 @@ func (sh *Shell) complete(line string, cursor int) editor.Completion {
 	case w.cmdPos && !strings.ContainsRune(w.text, '/') && !strings.HasPrefix(w.text, "~"):
 		comp.Candidates = sh.completeCommands(w.text)
 	default:
+		if cands, ok := sh.completeWithSpec(w, line, cursor); ok {
+			comp.Candidates = cands
+			break
+		}
+		if cands, ok := sh.completeArgs(w); ok {
+			comp.Candidates = cands
+			break
+		}
 		dirsOnly := w.command == "cd" || w.command == "pushd" || w.command == "rmdir"
 		comp.Candidates = sh.completeFiles(w, dirsOnly)
 	}

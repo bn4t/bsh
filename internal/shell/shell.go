@@ -46,8 +46,9 @@ type Shell struct {
 	hist   *history.Store
 
 	jobControl      bool
-	termIntegration bool      // write OSC 133/7/2 sequences for the terminal
-	paths           pathCache // which words name files, for highlighting
+	termIntegration bool                 // write OSC 133/7/2 sequences for the terminal
+	paths           pathCache            // which words name files, for highlighting
+	compSpecs       map[string]*compSpec // set with the complete builtin
 
 	lastStatus   int
 	lastDuration time.Duration
@@ -90,6 +91,9 @@ func New(opts Options) (*Shell, error) {
 		interp.Interactive(opts.Interactive),
 		interp.Params(params...),
 		interp.Builtin("history", sh.historyHandler),
+		interp.Builtin("compgen", sh.compgenHandler),
+		interp.Builtin("complete", sh.completeHandler),
+		interp.Builtin("compopt", sh.completeHandler),
 		interp.BackgroundContext(sh.jobsCtx),
 	}
 	if opts.Interactive {

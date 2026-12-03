@@ -72,6 +72,12 @@ In the search panel: type to filter (all words must match), `↑/↓` select,
 
 Typeahead is kept: keys you type while a command runs go to the next prompt.
 
+Tab completion knows git (subcommands, aliases, branches, remotes), make
+targets, ssh/scp hosts (from `~/.ssh/config` and `known_hosts`), jobs and
+signals for `kill`/`fg`/`bg`, variable names for `export`/`unset`, and
+commands after `sudo`, `which`, `env` and the like. Completions registered
+with `complete` take precedence.
+
 When history has no suggestion, bsh suggests the only file or command name
 that completes the word being typed. Arguments naming existing files are
 underlined. An unknown command gets a "did you mean" hint (define
@@ -111,7 +117,9 @@ Beyond the basics, bsh supports: file descriptors above 2 (`exec 3>&1`,
 `{fd}>file`, `N<>file`, `>|`, `read -u`), `printf -v`/`%q`/`%(fmt)T`,
 `PIPESTATUS`, `FUNCNAME`, `BASHPID`, `SECONDS`, `EPOCHREALTIME`,
 `declare -i/-l/-u`, extglob in parameter expansions, `wait -n`, `read -t`,
-`caller`, `ulimit` and `command_not_found_handle`. `BASH_VERSION` reports 5.2
+`caller`, `ulimit`, `command_not_found_handle`, and programmable completion
+(`complete -F func / -W words / -A action`, `compgen`, `compopt`, with
+`COMP_WORDS`, `COMP_CWORD`, `COMP_LINE` and `COMPREPLY`). `BASH_VERSION` reports 5.2
 so that scripts checking for bash run.
 
 ## Job control
@@ -144,8 +152,9 @@ internal/history/          SQLite store, search, suggestions, bash/zsh import
 
 ## Known limitations
 
-- Some bash builtins aren't implemented yet (`complete`, `compgen`, `bind`,
-  `fc`, `coproc`, parts of `shopt`), nor `DEBUG`/`RETURN` traps.
+- Some bash builtins aren't implemented yet (`bind`, `fc`, `coproc`, parts
+  of `shopt`), nor `DEBUG`/`RETURN` traps. `complete -D/-E/-I` are accepted
+  but ignored.
 - A job stopped with `Ctrl‑Z` while a shell function or loop runs only stops
   the program; the rest of the function or loop is abandoned rather than
   resumable with `fg`.
