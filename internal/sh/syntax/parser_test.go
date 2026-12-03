@@ -1448,6 +1448,7 @@ var errorCases = []errorCase{
 		"echo ${(",
 		langErr("1:6: parameter expansion flags are a zsh feature; tried parsing as LANG"),
 		langErr("1:8: reached EOF without matching `(` with `)`", LangZsh),
+		langErr("1:6: reached EOF without matching `${` with `}`", langBashLike),
 	),
 	errCase(
 		"echo $$(foo)",

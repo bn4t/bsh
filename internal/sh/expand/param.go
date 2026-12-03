@@ -165,6 +165,9 @@ func unsupportedParam(pe *syntax.ParamExp) bool {
 // of n, which may be a list like @ or a subscripted name like a[1], so
 // that any operators apply to that parameter.
 func (e *expander) resolveParam(pe *syntax.ParamExp) (param, error) {
+	if pe.Bad != "" {
+		return param{}, internal.Fatalf("%s: bad substitution", pe.Bad)
+	}
 	if unsupportedParam(pe) {
 		return param{}, fmt.Errorf("unsupported")
 	}

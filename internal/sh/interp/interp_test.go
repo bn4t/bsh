@@ -221,6 +221,22 @@ type runTest struct {
 }
 
 var runTests = []runTest{
+	// test and [ decide up to four arguments by their number, like bash
+	{"[ -n = -n ] && echo y", "y\n"},
+	{"[ ! = ! ] && echo y", "y\n"},
+	{`[ "(" = "(" ] && echo y`, "y\n"},
+	{"[ ! -n = x ]; echo $?", "0\n"},
+	{"[ -n -a -n ] && echo y", "y\n"},
+	{`[ a \< b ] && test b \> a && echo y`, "y\n"},
+	{"[ 1 -eq a ]; echo $?", "1:1: [: a: integer expected\n2\n #IGNORE bash prefixes the line"},
+	{`test " 3 " -gt -2 && echo y`, "y\n"},
+	// zsh syntax bash only rejects when expanding it
+	{"if false; then echo ${(k)a[@]} ${=x} ${${x}}; fi; echo ok", "ok\n"},
+	{"echo ${(M)x}; echo no", "${(M)x}: bad substitution\nexit status 1 #IGNORE bash prefixes the line"},
+	// set -o options bsh doesn't act on are kept
+	{"set -o posix -o vi; [[ -o posix && -o vi ]] && echo y", "y\n"},
+	{"set -C; echo $-", "hBC\n #IGNORE bash adds c"},
+	{"set -C; echo a >f; echo b >f; echo $?; echo c >|f; cat f", "f: cannot overwrite existing file\n1\nc\n #IGNORE bash prefixes the line"},
 	// no-op programs
 	{"", ""},
 	{"true", ""},

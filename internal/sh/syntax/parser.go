@@ -1665,6 +1665,9 @@ func (p *Parser) paramExp() *ParamExp {
 		Dollar: p.pos,
 		Short:  p.tok == dollar,
 	}
+	if !pe.Short && p.lang.in(langBashLike) && p.badParamStart() {
+		return p.badParamExp(pe, old)
+	}
 	if !pe.Short && p.r == '(' {
 		p.checkLang(pe.Pos(), LangZsh, `parameter expansion flags`)
 		pe.Flags = p.zshFlags()
@@ -1872,6 +1875,63 @@ zshPrefixLoop:
 	p.quote = old
 	pe.Rbrace = p.matched(pe.Dollar, dollBrace, rightBrace)
 	return pe
+}
+
+// badParamStart reports whether a ${ expansion starts with zsh syntax
+// that bash rejects when expanding it: flags like ${(k)a}, the ${=a},
+// ${~a} and ${+a} prefixes, or a nested ${${a}}.
+func (p *Parser) badParamStart() bool {
+	switch p.r {
+	case '(':
+		return true
+	case '=', '~', '+':
+		return paramNameStartRune(p.peek())
+	case '$':
+		next := p.peek()
+		return next == '{' || next == '('
+	}
+	return false
+}
+
+// badParamExp reads the rest of an expansion bash can't parse, up to its
+// matching '}', into [ParamExp.Bad].
+func (p *Parser) badParamExp(pe *ParamExp, oldQuote quoteState) *ParamExp {
+	depth := 0
+	inSingle := false
+	for p.newLit(p.r); ; p.rune() {
+		switch p.r {
+		case runeEOF:
+			p.endLit()
+			p.tok = _EOF
+			p.quote = oldQuote
+			p.matchingErr(pe.Dollar, dollBrace, rightBrace)
+			return pe
+		case '\\':
+			if !inSingle {
+				p.rune()
+			}
+		case '\'':
+			inSingle = !inSingle
+		case '{':
+			if !inSingle {
+				depth++
+			}
+		case '}':
+			if inSingle {
+				continue
+			}
+			if depth > 0 {
+				depth--
+				continue
+			}
+			pe.Bad = "${" + p.endLit() + "}"
+			pe.Rbrace = p.nextPos()
+			p.rune()
+			p.quote = oldQuote
+			p.next()
+			return pe
+		}
+	}
 }
 
 // paramNameStart reports whether a parameter name can begin after a prefix rune

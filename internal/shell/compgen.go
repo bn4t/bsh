@@ -399,11 +399,18 @@ func (sh *Shell) completeWithSpec(w wordAt, line string, cursor int) ([]editor.C
 		sort.Strings(matches)
 	}
 	matches = slices.Compact(matches)
-	filenames := spec.has("filenames") || slices.Contains(spec.actions, "file") || slices.Contains(spec.actions, "directory")
+	filenames := spec.has("filenames") || spec.has("dirnames") || spec.has("plusdirs") ||
+		slices.Contains(spec.actions, "file") || slices.Contains(spec.actions, "directory")
 	var out []editor.Candidate
 	for _, m := range matches {
-		c := editor.Candidate{Value: quoteWord(m, w.quote), Display: m, Suffix: " "}
+		// Like bash, matches go on the line as they are, unless they
+		// are file names, which are quoted. Completion functions use
+		// that to add their own suffixes, as git's do with "-o nospace"
+		// and replies like "checkout ".
+		c := editor.Candidate{Value: m, Display: strings.TrimRight(m, " "), Suffix: " "}
 		if filenames {
+			c.Value = quoteWord(m, w.quote)
+			c.Display = m
 			c.Display = filepath.Base(m)
 			p := expandTilde(m)
 			if !filepath.IsAbs(p) {

@@ -290,6 +290,7 @@ _node: {
 	Rbrace?:      #Pos
 	Short?:       bool
 	Flags?:       #Lit
+	Bad?:         string
 	Excl?:        bool
 	Length?:      bool
 	Width?:       bool

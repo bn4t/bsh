@@ -1145,6 +1145,9 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "Bad": {
+                    "type": "string"
+                },
                 "Dollar": {
                     "$ref": "#/$defs/Pos"
                 },

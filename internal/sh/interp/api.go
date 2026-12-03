@@ -193,6 +193,9 @@ type Runner struct {
 	mainFile string
 	// invocationFlags end $-: "c" for -c, "s" for commands from stdin.
 	invocationFlags string
+	// testNotInt is the first operand of a numeric test or [ comparison
+	// which isn't an integer, an error.
+	testNotInt string
 	// defFiles records the file each function body was defined in.
 	defFiles     *sync.Map
 	pipeStatus   []int     // exit codes of the last pipeline, for PIPESTATUS

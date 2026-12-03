@@ -1034,6 +1034,10 @@ func (p *Printer) paramExp(pe *ParamExp) {
 		p.wroteIndex(pe.Index)
 		return
 	}
+	if pe.Bad != "" {
+		p.w.WriteString(pe.Bad)
+		return
+	}
 	p.w.WriteByte('$')
 	if !pe.Short {
 		p.w.WriteByte('{')

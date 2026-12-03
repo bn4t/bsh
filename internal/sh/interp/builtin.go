@@ -747,6 +747,7 @@ dispatch:
 				return failf(2, "%v: %s: unary operator expected\n", pos, args[0])
 			}
 		}
+		expr, ok := posixTest(args)
 		parseErr := false
 		p := testParser{
 			rem: args,
@@ -755,13 +756,20 @@ dispatch:
 				parseErr = true
 			},
 		}
-		p.next()
-		expr := p.classicTest("[", false)
-		if parseErr {
-			exit.code = 2
-			return exit
+		if !ok {
+			p.next()
+			expr = p.classicTest("[", false)
+			if parseErr {
+				exit.code = 2
+				return exit
+			}
 		}
+		r.testNotInt = ""
 		exit.oneIf(r.bashTest(ctx, expr, true) == "")
+		if bad := r.testNotInt; bad != "" {
+			r.testNotInt = ""
+			return failf(2, "%v: %s: %s: integer expected\n", pos, name, bad)
+		}
 	case "exec":
 		// TODO: Consider unix.Exec, i.e. actually replacing
 		// the process. It's in theory what a shell should do,

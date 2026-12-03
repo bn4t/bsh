@@ -53,7 +53,20 @@ func (r *Runner) bashTest(ctx context.Context, expr syntax.TestExpr, classic boo
 			}
 			return ""
 		}
-		if r.binTest(ctx, x.Op, r.bashTest(ctx, x.X, classic), r.bashTest(ctx, x.Y, classic)) {
+		left, right := r.bashTest(ctx, x.X, classic), r.bashTest(ctx, x.Y, classic)
+		if classic && x.Op >= syntax.TsEql && x.Op <= syntax.TsGtr {
+			// test and [ compare integers only, unlike [[ which
+			// evaluates its operands as arithmetic.
+			for _, s := range [...]string{left, right} {
+				if !classicInt(s) {
+					if r.testNotInt == "" {
+						r.testNotInt = s
+					}
+					return ""
+				}
+			}
+		}
+		if r.binTest(ctx, x.Op, left, right) {
 			return "1"
 		}
 		return ""
@@ -64,6 +77,22 @@ func (r *Runner) bashTest(ctx context.Context, expr syntax.TestExpr, classic boo
 		return ""
 	}
 	return ""
+}
+
+// classicInt reports whether s is an integer as test and [ accept it:
+// optional blanks around an optionally signed run of digits.
+func classicInt(s string) bool {
+	s = strings.Trim(s, " \t\n")
+	s = strings.TrimLeft(s, "+-")
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // regexpWord expands the right-hand side of [[ str =~ regexp ]]. Like in

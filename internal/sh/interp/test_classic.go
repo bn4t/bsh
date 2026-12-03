@@ -49,6 +49,48 @@ func (p *testParser) followWord(fval string) *syntax.Word {
 	return w
 }
 
+// posixTest decides test and [ with up to four arguments by their number,
+// as POSIX and bash do, so that operands which look like operators work:
+// [ "$1" = -n ] compares strings, and [ ! = ! ] is true. It reports false
+// when the general grammar should parse the arguments instead.
+func posixTest(args []string) (syntax.TestExpr, bool) {
+	not := func(x syntax.TestExpr, ok bool) (syntax.TestExpr, bool) {
+		if !ok {
+			return nil, false
+		}
+		return &syntax.UnaryTest{Op: syntax.TsNot, X: x}, true
+	}
+	switch len(args) {
+	case 1:
+		return expandedWord(args[0]), true
+	case 2:
+		if args[0] == "!" {
+			return not(expandedWord(args[1]), true)
+		}
+		if op := testUnaryOp(args[0]); op != illegalTok && op != syntax.TsParen {
+			return &syntax.UnaryTest{Op: op, X: expandedWord(args[1])}, true
+		}
+	case 3:
+		if op := testBinaryOp(args[1]); op != illegalTok {
+			return &syntax.BinaryTest{Op: op, X: expandedWord(args[0]), Y: expandedWord(args[2])}, true
+		}
+		if args[0] == "!" {
+			return not(posixTest(args[1:]))
+		}
+		if args[0] == "(" && args[2] == ")" {
+			return expandedWord(args[1]), true
+		}
+	case 4:
+		if args[0] == "!" {
+			return not(posixTest(args[1:]))
+		}
+		if args[0] == "(" && args[3] == ")" {
+			return posixTest(args[1:3])
+		}
+	}
+	return nil, false
+}
+
 // expandedWord returns a word for an argument which was already expanded,
 // so that expanding it again keeps it as-is, including any backslashes.
 func expandedWord(s string) *syntax.Word {
@@ -201,6 +243,10 @@ func testBinaryOp(val string) syntax.BinTestOperator {
 		return syntax.TsMatch
 	case "!=":
 		return syntax.TsNoMatch
+	case "<":
+		return syntax.TsBefore
+	case ">":
+		return syntax.TsAfter
 	case "-nt":
 		return syntax.TsNewer
 	case "-ot":

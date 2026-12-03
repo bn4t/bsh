@@ -748,6 +748,12 @@ type ParamExp struct {
 
 	Flags *Lit // ${(flags)a} with [LangZsh]
 
+	// Bad holds the source of an expansion in another shell's syntax,
+	// like zsh's ${(k)a}, which bash parses as a whole and only rejects as
+	// a bad substitution when it is expanded; scripts guard such code with
+	// checks like [[ -n $ZSH_VERSION ]]. The other fields are then unset.
+	Bad string
+
 	// Only one of these is set at a time.
 	// TODO(v4): perhaps use an Operator token here,
 	// given how we've grown the number of booleans
