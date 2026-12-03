@@ -1287,19 +1287,17 @@ func (r *Runner) printDeclare(name string, vr expand.Variable) {
 			if vr.Indexes != nil {
 				idx = vr.Indexes[i]
 			}
-			r.outf("[%d]=%s", idx, quoteBash(v))
+			r.outf("[%d]=%s", idx, declQuote(v))
 		}
 		r.out(")\n")
 	case expand.Associative:
 		r.out("=(")
-		sep := ""
 		for _, k := range slices.Sorted(maps.Keys(vr.Map)) {
-			r.outf("%s[%s]=%s", sep, quoteBash(k), quoteBash(vr.Map[k]))
-			sep = " "
+			r.outf("[%s]=%s ", assocKeyQuote(k), declQuote(vr.Map[k]))
 		}
 		r.out(")\n")
 	default:
-		r.outf("=%s\n", quoteBash(vr.Str))
+		r.outf("=%s\n", declQuote(vr.Str))
 	}
 }
 
@@ -1472,7 +1470,11 @@ func (r *Runner) letArgString(printer *syntax.Printer, expr syntax.ArithmExpr) s
 }
 
 func (r *Runner) match(pat, name string) bool {
-	matcher, err := internal.ExtendedPatternMatcher(pat, pattern.EntireString|pattern.ExtendedOperators)
+	mode := pattern.EntireString | pattern.ExtendedOperators
+	if r.shopt("nocasematch") {
+		mode |= pattern.NoGlobCase
+	}
+	matcher, err := internal.ExtendedPatternMatcher(pat, mode)
 	if err != nil {
 		// A malformed pattern simply does not match, like in bash.
 		// Any other error, such as an unsupported extended pattern, is reported.
@@ -1816,6 +1818,7 @@ func (r *Runner) enterCall(name string, depth *int) bool {
 }
 
 func (r *Runner) exec(ctx context.Context, pos syntax.Pos, args []string) {
+	r.hash.ran(args[0])
 	r.exit.fromHandlerError(r.execHandler(r.handlerCtx(ctx, handlerKindExec, pos), args))
 }
 

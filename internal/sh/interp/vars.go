@@ -456,10 +456,7 @@ func shellInfoVar(name string) expand.Variable {
 			vr.Kind, vr.Str = expand.String, exe
 		}
 	case "OSTYPE":
-		vr.Kind, vr.Str = expand.String, runtime.GOOS
-		if runtime.GOOS == "linux" {
-			vr.Str = "linux-gnu"
-		}
+		vr.Kind, vr.Str = expand.String, osType()
 	case "HOSTTYPE":
 		vr.Kind, vr.Str = expand.String, map[string]string{"amd64": "x86_64", "arm64": "aarch64", "386": "i686"}[runtime.GOARCH]
 		if vr.Str == "" {

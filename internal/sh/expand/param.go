@@ -555,7 +555,10 @@ func (e *expander) paramOp(op string, p param, str string, set bool) (string, er
 		if !set {
 			return "", nil // like Bash, an unset value is not quoted
 		}
-		return syntax.Quote(str, syntax.LangBash)
+		if strings.ContainsFunc(str, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+			return syntax.Quote(str, syntax.LangBash)
+		}
+		return "'" + strings.ReplaceAll(str, "'", `'\''`) + "'", nil
 	case "E":
 		return e.ansiCQuoted(str), nil
 	case "P":

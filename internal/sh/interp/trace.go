@@ -112,3 +112,24 @@ func (t *tracer) call(fields []string) {
 		t.string(quoteBash(field))
 	}
 }
+
+// declQuote quotes a value the way bash's declare -p does: in double
+// quotes, or ANSI-C quoted if it holds control characters.
+func declQuote(s string) string {
+	if strings.ContainsFunc(s, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
+		return quoteBash(s)
+	}
+	return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`, "`", "\\`").Replace(s) + `"`
+}
+
+// assocKeyQuote quotes an associative array key like declare -p: bare if
+// it is a plain word, else in double quotes.
+func assocKeyQuote(k string) string {
+	if k != "" && !strings.ContainsFunc(k, func(r rune) bool {
+		return !(r == '_' || r == '-' || r == '.' || r == '/' || r == ':' || r == '@' || r == '+' ||
+			('0' <= r && r <= '9') || ('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z'))
+	}) {
+		return k
+	}
+	return declQuote(k)
+}

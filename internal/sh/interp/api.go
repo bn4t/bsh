@@ -314,6 +314,8 @@ type Runner struct {
 	curCmd syntax.Command
 	// subshellLevel counts nested subshells, for BASH_SUBSHELL.
 	subshellLevel int
+	// hash remembers the programs run, for the hash builtin.
+	hash *hashTable
 }
 
 // exitStatus holds the state of the shell after running one command.
@@ -797,10 +799,10 @@ func BashOpts(args ...string) RunnerOption {
 			if opt == nil {
 				return fmt.Errorf("invalid option name: %q", name)
 			}
-			if !supported {
+			if !supported && name == "login_shell" {
 				return fmt.Errorf("unsupported option: %q", name)
 			}
-			*opt = mode == "-s"
+			*opt = mode == "-s" // kept as set, like the shopt builtin
 		}
 		if r.didReset {
 			// Some options affect expansion; before the first reset,
@@ -1006,6 +1008,16 @@ func (r *Runner) posixOptByFlag(flag byte) *bool {
 	}
 	return nil
 }
+
+// shopt reports whether a bash option is on.
+func (r *Runner) shopt(name string) bool {
+	opt, _ := r.bashOptByName(name)
+	return opt != nil && *opt
+}
+
+// Shopt reports whether a bash option set with shopt is on, such as
+// autocd, which the interactive shell implements.
+func (r *Runner) Shopt(name string) bool { return r.shopt(name) }
 
 func (r *Runner) bashOptByName(name string) (status *bool, supported bool) {
 	for i, opt := range bashOptsTable {
@@ -1255,6 +1267,7 @@ func (r *Runner) Reset() {
 		interactive:          r.interactive,
 		customBuiltins:       r.customBuiltins,
 		holds:                r.holds, // only set mid-statement, for a nested shell
+		hash:                 &hashTable{},
 
 		// These can be set by functions like [Dir] or [Params], but
 		// builtins can overwrite them; reset the fields to whatever the
@@ -1602,6 +1615,7 @@ func (r *Runner) subshell(background bool) *Runner {
 		nextFrame:            r.nextFrame,
 		curCmd:               r.curCmd,
 		subshellLevel:        r.subshellLevel + 1,
+		hash:                 r.hash,
 		fds:                  r.fds,
 		funcLines:            slices.Clip(r.funcLines),
 		pipeStatus:           slices.Clone(r.pipeStatus),

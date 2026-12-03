@@ -222,13 +222,10 @@ dispatch:
 	case "enable":
 		return r.runEnable(args)
 	case "times":
-		// js/wasm has no per-process CPU accounting at all, so report zeros
-		// in bash's format — shell user/sys, then children user/sys — rather
-		// than fail.
-		// TODO: report real times on platforms that can, via os/exec's
-		// ProcessState or syscall.Getrusage. Not urgent; nothing depends on
-		// the values being non-zero.
-		r.out("0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n")
+		// The shell's user and system time, then its children's.
+		su, ss, cu, cs := cpuTimes()
+		r.outf("%s %s\n%s %s\n", elapsedString(su, false), elapsedString(ss, false),
+			elapsedString(cu, false), elapsedString(cs, false))
 	case "umask":
 		asCommand, symbolic := false, false
 		fp := flagParser{remaining: args}
@@ -627,7 +624,7 @@ dispatch:
 			exit.code = 1
 		}
 	case "hash":
-		// TODO: implement. for now, having this as a no-op is better than nothing.
+		return r.hashBuiltin(args)
 	case "eval":
 		src := strings.Join(args, " ")
 		p := syntax.NewParser()
@@ -1115,8 +1112,16 @@ dispatch:
 					r.printOptLine(opt.name, r.opts[i], true)
 				}
 			} else {
-				for i, opt := range bashOptsTable {
-					r.printOptLine(opt.name, r.opts[len(posixOptsTable)+i], opt.supported)
+				// Sorted by name like bash, at its shopt width.
+				order := make([]int, len(bashOptsTable))
+				for i := range order {
+					order[i] = i
+				}
+				slices.SortFunc(order, func(a, b int) int {
+					return strings.Compare(bashOptsTable[a].name, bashOptsTable[b].name)
+				})
+				for _, i := range order {
+					r.outf("%-20s\t%s\n", bashOptsTable[i].name, optStatusText(r.opts[len(posixOptsTable)+i]))
 				}
 			}
 			break
@@ -1135,7 +1140,10 @@ dispatch:
 
 			switch mode {
 			case "-s", "-u":
-				if !supported {
+				// Options bsh doesn't implement are kept as set, so that
+				// bash startup files setting them work; login_shell is
+				// read-only, as in bash.
+				if !supported && arg == "login_shell" {
 					return failf(1, "shopt: unsupported option %q\n", arg)
 				}
 				*opt = mode == "-s"
@@ -1147,7 +1155,11 @@ dispatch:
 						allSet = false
 					}
 				} else {
-					r.printOptLine(arg, *opt, supported)
+					if posixOpts {
+						r.printOptLine(arg, *opt, supported)
+					} else {
+						r.outf("%-20s\t%s\n", arg, optStatusText(*opt))
+					}
 				}
 			}
 		}
@@ -1310,12 +1322,7 @@ func (r *Runner) printDirs() {
 }
 
 func (r *Runner) printOptLine(name string, enabled, supported bool) {
-	state := optStatusText(enabled)
-	if supported {
-		r.outf("%s\t%s\n", name, state)
-		return
-	}
-	r.outf("%s\t%s\t(%q not supported)\n", name, state, optStatusText(!enabled))
+	r.outf("%-15s\t%s\n", name, optStatusText(enabled))
 }
 
 // errReadTooLarge is like the size limit of an expansion,
