@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
-	"mvdan.cc/sh/v3/interp"
-	"mvdan.cc/sh/v3/syntax"
+	"github.com/bn4t/bsh/internal/sh/interp"
+	"github.com/bn4t/bsh/internal/sh/syntax"
 )
 
 var (

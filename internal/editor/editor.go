@@ -347,14 +347,16 @@ func (m *model) updateEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	}
 
 	switch key {
-	case "enter", "ctrl+m":
+	case "enter", "ctrl+m", "ctrl+j":
+		// Ctrl-J is a newline character: what Enter sends when it was typed
+		// ahead while a command ran, as the terminal then turns \r into \n.
 		t := m.text()
 		if m.cfg.NeedsMore != nil && m.cfg.NeedsMore(t) {
 			m.insert("\n")
 			return m, nil
 		}
 		return m.finish(Request{Line: t}, "")
-	case "alt+enter", "ctrl+j", "shift+enter":
+	case "alt+enter", "shift+enter":
 		m.insert("\n")
 	case "ctrl+c":
 		return m.finish(Request{Interrupted: true}, "^C")
@@ -617,7 +619,7 @@ func (m *model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "esc", "ctrl+g", "ctrl+c":
 		m.search = nil
 		return m, nil
-	case "enter", "ctrl+m":
+	case "enter", "ctrl+m", "ctrl+j":
 		if cmd, ok := selected(); ok {
 			m.setBuffer(cmd)
 			m.search = nil

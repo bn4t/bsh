@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	"mvdan.cc/sh/v3/expand"
+	"github.com/bn4t/bsh/internal/sh/expand"
 
 	"github.com/bn4t/bsh/internal/editor"
 	"github.com/bn4t/bsh/internal/history"
@@ -151,7 +151,7 @@ func (sh *Shell) completeCommands(prefix string) []editor.Candidate {
 			names = append(names, n)
 		}
 	}
-	for _, a := range sh.aliasNames() {
+	for _, a := range sh.runner.Aliases() {
 		add(a)
 	}
 	for f := range sh.runner.Funcs {

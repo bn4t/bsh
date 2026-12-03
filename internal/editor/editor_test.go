@@ -175,3 +175,14 @@ func TestRenderWrapsAndPlacesCursor(t *testing.T) {
 		t.Fatalf("cursor after ctrl+a at (%d,%d), want (2,0)", x, y)
 	}
 }
+
+// Enter typed ahead while a command ran arrives as \n (Ctrl-J), because the
+// terminal was in cooked mode; it must still run the line.
+func TestCtrlJAccepts(t *testing.T) {
+	m := newModel(Config{})
+	m.handler = func(Request) Response { return Response{} }
+	typeKeys(m, "echo hi", "ctrl+j")
+	if !m.running {
+		t.Fatalf("ctrl+j should accept the line, got %q", m.text())
+	}
+}

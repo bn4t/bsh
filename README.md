@@ -3,9 +3,13 @@
 A bash-compatible interactive shell written in Go, with SQLite-backed,
 searchable history.
 
-- **Bash compatible**: scripts and commands run on [mvdan.cc/sh](https://github.com/mvdan/sh),
-  a bash parser and interpreter in Go: arrays, `[[ ]]`, functions, arithmetic,
-  here-docs, process substitution, traps, aliases, and more.
+- **Bash compatible**: bsh has its own bash parser and interpreter in
+  `internal/sh`, forked from [mvdan.cc/sh](https://github.com/mvdan/sh) (BSD-3, see
+  `internal/sh/LICENSE`): arrays, `[[ ]]`, functions, arithmetic, here-docs,
+  process substitution, traps, aliases, and more.
+- **Job control**: `Ctrl‑Z`, `fg`, `bg`, `jobs`, `kill %n`, `wait`, with process
+  groups and terminal hand-over like bash, so `vim`, `less` and friends
+  suspend and resume properly.
 - **SQLite history**: every command is stored with its directory, exit
   status, duration, session and timestamp, and can be searched by any of them.
 - **Line editor** built on [Bubble Tea](https://github.com/charmbracelet/bubbletea) v2
@@ -53,6 +57,7 @@ commands, and the exit status of failed ones.
 | `Ctrl‑U`, `Ctrl‑K`, `Ctrl‑Y` | kill to start / to end, yank |
 | `Ctrl‑T`, `Ctrl‑L` | transpose, clear screen |
 | `Ctrl‑C`, `Ctrl‑D` | abandon line, exit on an empty line |
+| `Ctrl‑Z` (while a command runs) | stop it; `fg` / `bg` continue it |
 
 In the search panel: type to filter (all words must match), `↑/↓` select,
 `Enter` runs, `Tab` puts the command on the line for editing, `Esc` cancels.
@@ -80,10 +85,28 @@ The builtin also works from other shells, e.g. `bsh -c 'history search docker'`
 (non-interactive shells query history but never record it). It's plain SQLite,
 so `sqlite3 "$(bsh -c 'history path')"` works too.
 
+## Job control
+
+Interactive shells on a terminal run each command line as a foreground job in
+its own process group. As in bash:
+
+- `Ctrl‑Z` stops the job and abandons the rest of the line (`$?` is 146);
+  `Ctrl‑C` interrupts it (`$?` is 130).
+- `cmd &` prints `[n] pid`; finished and stopped jobs are reported before
+  the next prompt. A background job reading from the terminal is stopped.
+- `jobs [-n|-p]`, `fg [%n]`, `bg [%n]`, `kill [-SIG] %n|pid`, `kill -l`,
+  `wait`, `disown`.
+- `exit` with stopped jobs warns once (`There are stopped jobs.`); exiting
+  again sends them `SIGHUP` and `SIGCONT`.
+
+Without a terminal (scripts, `-c`, `bsh -i` on a pipe) there is no job
+control, and background jobs run in the shell's process group.
+
 ## Layout
 
 ```
-main.go                    flags, mode selection
+main.go                    flags, mode selection (main_test.go drives bsh on a pty)
+internal/sh/               bsh's own parser and interpreter (fork of mvdan.cc/sh), incl. job control
 internal/shell/            interpreter wiring, prompt, highlighting, completion, builtins
 internal/editor/           Bubble Tea line editor, search panel, completion menu
 internal/history/          SQLite store, search, suggestions, bash/zsh import
@@ -91,10 +114,9 @@ internal/history/          SQLite store, search, suggestions, bash/zsh import
 
 ## Known limitations
 
-- **No job control yet**: `Ctrl‑Z`, `fg`, `bg` and `jobs` don't work. Ctrl‑Z is
-  ignored so a stopped program can't hang the shell. Background jobs (`cmd &`, `wait`) work.
-- Bash builtins that mvdan.cc/sh doesn't implement (`complete`, `compgen`,
-  `bind`, `fc`, `coproc`, parts of `shopt`) are unavailable.
-- An `EXIT` trap also fires when an interactive line fails with `${var?}`
-  (interpreter quirk).
+- Some bash builtins aren't implemented yet (`complete`, `compgen`, `bind`,
+  `fc`, `coproc`, parts of `shopt`).
+- A job stopped with `Ctrl‑Z` while a shell function or loop runs only stops
+  the program; the rest of the function or loop is abandoned rather than
+  resumable with `fg`.
 - `set -e` in an interactive shell doesn't exit the shell on failure.

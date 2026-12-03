@@ -13,33 +13,16 @@ import (
 	"time"
 
 	"charm.land/lipgloss/v2"
+	"github.com/bn4t/bsh/internal/sh/interp"
 	"github.com/charmbracelet/x/term"
-	"mvdan.cc/sh/v3/interp"
 
 	"github.com/bn4t/bsh/internal/history"
 )
 
-const historyBuiltinName = "__bsh_history"
-
-// builtinMiddleware adds bsh's own builtins in front of running programs.
-func (sh *Shell) builtinMiddleware(next interp.ExecHandlerFunc) interp.ExecHandlerFunc {
-	return func(ctx context.Context, args []string) error {
-		switch args[0] {
-		case historyBuiltinName:
-			hc := interp.HandlerCtx(ctx)
-			return sh.historyBuiltin(ctx, hc.Stdout, hc.Stderr, hc.Dir, args[1:])
-		}
-		hc := interp.HandlerCtx(ctx)
-		if _, err := interp.LookPathDir(hc.Dir, hc.Env, args[0]); err != nil {
-			if strings.Contains(args[0], "/") {
-				fmt.Fprintf(hc.Stderr, "bsh: %s: No such file or directory\n", args[0])
-			} else {
-				fmt.Fprintf(hc.Stderr, "bsh: %s: command not found\n", args[0])
-			}
-			return interp.ExitStatus(127)
-		}
-		return next(ctx, args)
-	}
+// historyHandler implements the history builtin.
+func (sh *Shell) historyHandler(ctx context.Context, args []string) error {
+	hc := interp.HandlerCtx(ctx)
+	return sh.historyBuiltin(ctx, hc.Stdout, hc.Stderr, hc.Dir, args[1:])
 }
 
 const historyUsage = `usage: history [N]                       show the last N commands (default 25)

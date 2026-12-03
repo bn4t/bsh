@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"mvdan.cc/sh/v3/interp"
+	"github.com/bn4t/bsh/internal/sh/interp"
 )
 
 // SGR color codes used by the highlighter. Styling is done by hand rather
