@@ -468,10 +468,28 @@ dispatch:
 		}
 		r.outf("%s\n", pwd)
 	case "cd":
+		physical := false
+		for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
+			flag := args[0]
+			if flag == "--" {
+				args = args[1:]
+				break
+			}
+			if strings.Trim(flag[1:], "LPe@") != "" {
+				return failf(2, "cd: %s: invalid option\ncd: usage: cd [-L|[-P [-e]]] [-@] [dir]\n", flag)
+			}
+			if i := strings.LastIndexAny(flag, "LP"); i > 0 {
+				physical = flag[i] == 'P'
+			}
+			args = args[1:]
+		}
 		var path string
 		switch len(args) {
 		case 0:
 			path = r.envGet("HOME")
+			if path == "" {
+				return failf(1, "cd: HOME not set\n")
+			}
 		case 1:
 			path = args[0]
 
@@ -479,10 +497,21 @@ dispatch:
 			// ref: https://www.man7.org/linux/man-pages/man1/cd.1p.html#OPERANDS
 			if path == "-" {
 				path = r.envGet("OLDPWD")
+				if path == "" {
+					return failf(1, "cd: OLDPWD not set\n")
+				}
 				r.outf("%s\n", path)
+			} else if found, ok := r.searchCDPath(ctx, path); ok {
+				path = found
+				r.outf("%s\n", found) // like bash, show where CDPATH led
 			}
 		default:
-			return failf(2, "usage: cd [dir]\n")
+			return failf(2, "cd: too many arguments\n")
+		}
+		if physical {
+			if real, err := filepath.EvalSymlinks(r.absPath(path)); err == nil {
+				path = real
+			}
 		}
 		exit.code = r.changeDir(ctx, "cd", path)
 	case "wait":
@@ -1405,6 +1434,29 @@ func (r *Runner) changeDir(ctx context.Context, cmd, path string) uint8 {
 	}
 	r.setDir(apath)
 	return 0
+}
+
+// searchCDPath looks a relative directory up in CDPATH, like bash. It
+// reports false if CDPATH doesn't apply or has no match outside ".".
+func (r *Runner) searchCDPath(ctx context.Context, path string) (string, bool) {
+	cdpath := r.envGet("CDPATH")
+	if cdpath == "" || filepath.IsAbs(path) || path == "." || path == ".." ||
+		strings.HasPrefix(path, "./") || strings.HasPrefix(path, "../") {
+		return "", false
+	}
+	for _, base := range strings.Split(cdpath, ":") {
+		if base == "" || base == "." {
+			if _, err := r.checkDir(ctx, path); err == nil {
+				return "", false // found in the current directory: no message
+			}
+			continue
+		}
+		cand := filepath.Join(base, path)
+		if _, err := r.checkDir(ctx, cand); err == nil {
+			return cand, true
+		}
+	}
+	return "", false
 }
 
 // checkDir resolves path to an absolute directory which can be changed to.

@@ -509,7 +509,12 @@ func (sh *Shell) execLine(ctx context.Context, line string) bool {
 	cwd := sh.runner.Dir
 	start := time.Now()
 	sh.commandStart(line)
-	status, exited := sh.runInteractive(ctx, line, "")
+	run := line
+	if dir, ok := sh.autocd(line); ok {
+		fmt.Fprintf(os.Stderr, "cd -- %s\n", dir) // like bash
+		run = "cd -- " + quoteWord(dir, 0)
+	}
+	status, exited := sh.runInteractive(ctx, run, "")
 	sh.commandEnd(status)
 	sh.lastDuration = time.Since(start)
 	sh.lastStatus = status

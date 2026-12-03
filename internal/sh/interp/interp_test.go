@@ -302,7 +302,9 @@ var runTests = []runTest{
 	{"printf", "usage: printf format [arguments]\nexit status 2 #JUSTERR"},
 	{"break", "break is only useful in a loop\n #JUSTERR"},
 	{"continue", "continue is only useful in a loop\n #JUSTERR"},
-	{"cd a b", "usage: cd [dir]\nexit status 2 #JUSTERR"},
+	{"cd a b", "cd: too many arguments\nexit status 2 #JUSTERR"},
+	{"cd -- / && pwd", "/\n"},
+	{"cd -x", "cd: -x: invalid option\ncd: usage: cd [-L|[-P [-e]]] [-@] [dir]\nexit status 2 #JUSTERR"},
 	{"shift a", "usage: shift [n]\nexit status 2 #JUSTERR"},
 	{"set -- a b; shift -1; echo $? $@", "shift: -1: shift count out of range\n1 a b\n #JUSTERR"},
 	// Shifting past the end fails silently, leaving the parameters alone.

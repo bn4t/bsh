@@ -338,7 +338,34 @@ func (sh *Shell) commandExists(name string) bool {
 	if _, ok := sh.runner.Funcs[name]; ok {
 		return true
 	}
-	return sh.cmdCache.has(sh.getVar("PATH"), name)
+	if sh.cmdCache.has(sh.getVar("PATH"), name) {
+		return true
+	}
+	_, ok := sh.autocd(name)
+	return ok
+}
+
+// autocd implements shopt -s autocd: a line that is just the name of a
+// directory, and not of a command, changes to it.
+func (sh *Shell) autocd(line string) (string, bool) {
+	word := strings.TrimSpace(line)
+	if word == "" || strings.ContainsAny(word, " \t\n;&|<>()$`'\"\\*?[{") || !sh.runner.Shopt("autocd") {
+		return "", false
+	}
+	if !strings.Contains(word, "/") && word != "." && word != ".." {
+		if interp.IsBuiltin(word) || shellKeywords[word] || sh.isAlias(word) ||
+			sh.runner.Funcs[word] != nil || sh.cmdCache.has(sh.getVar("PATH"), word) {
+			return "", false
+		}
+	}
+	p := expandTilde(word)
+	if !filepath.IsAbs(p) {
+		p = filepath.Join(sh.runner.Dir, p)
+	}
+	if fi, err := os.Stat(p); err != nil || !fi.IsDir() {
+		return "", false
+	}
+	return word, true
 }
 
 func expandTilde(p string) string {
