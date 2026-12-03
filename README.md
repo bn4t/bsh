@@ -36,13 +36,15 @@ To use it as your login shell, add its path to `/etc/shells` and run `chsh -s /p
 bsh                      interactive shell
 bsh script.sh args...    run a script
 bsh -c 'cmd' [name args] run a command string ($0=name, $1...=args)
-bsh -l / --login         login shell: source /etc/profile and ~/.bsh_profile, ~/.bash_profile or ~/.profile
-bsh --norc               skip ~/.bshrc
-bsh --rcfile FILE        use FILE instead of ~/.bshrc
+bsh -l / --login         login shell: source /etc/profile, then ~/.config/bsh/profile, ~/.bash_profile or ~/.profile
+bsh --norc               skip ~/.config/bsh/bshrc
+bsh --rcfile FILE        use FILE instead of ~/.config/bsh/bshrc
 bsh --nohistory          don't record history
 ```
 
-Interactive shells source `~/.bshrc`. `PS1`, `PS2` and `PROMPT_COMMAND` work as in
+bsh keeps its configuration in `$XDG_CONFIG_HOME/bsh` (default
+`~/.config/bsh`): interactive shells source `bshrc` there, and login shells
+`profile` (falling back to `~/.bash_profile` or `~/.profile`). `PS1`, `PS2` and `PROMPT_COMMAND` work as in
 bash (`\u \h \w \W \$ \t \n \e \[ \]`… plus `$(...)` and `$VAR`). Without
 `PS1`, bsh shows its own prompt: directory, git branch, duration of slow
 commands, and the exit status of failed ones.

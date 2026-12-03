@@ -32,7 +32,7 @@ type Options struct {
 	Interactive bool
 	Login       bool
 	NoRC        bool
-	RCFile      string   // overrides ~/.bshrc
+	RCFile      string   // overrides ConfigDir()/bshrc
 	Name        string   // $0
 	Args        []string // positional parameters
 	HistoryPath string   // "" means history.DefaultPath(); "-" disables history
@@ -282,6 +282,17 @@ func (sh *Shell) sourceFile(ctx context.Context, path string) bool {
 	return exited
 }
 
+// ConfigDir is where bsh's own configuration lives: $XDG_CONFIG_HOME/bsh,
+// else ~/.config/bsh (also on macOS, like most command-line tools).
+func ConfigDir() string {
+	base := os.Getenv("XDG_CONFIG_HOME")
+	if base == "" || !filepath.IsAbs(base) {
+		home, _ := os.UserHomeDir()
+		base = filepath.Join(home, ".config")
+	}
+	return filepath.Join(base, "bsh")
+}
+
 // startup sources profile and rc files, and reports whether one ran exit.
 func (sh *Shell) startup(ctx context.Context) bool {
 	home, _ := os.UserHomeDir()
@@ -289,8 +300,12 @@ func (sh *Shell) startup(ctx context.Context) bool {
 		if sh.sourceFile(ctx, "/etc/profile") {
 			return true
 		}
-		for _, f := range []string{".bsh_profile", ".bash_profile", ".profile"} {
-			p := filepath.Join(home, f)
+		// bsh's own profile, else the ones bash would read.
+		for _, p := range []string{
+			filepath.Join(ConfigDir(), "profile"),
+			filepath.Join(home, ".bash_profile"),
+			filepath.Join(home, ".profile"),
+		} {
 			if _, err := os.Stat(p); err == nil {
 				if sh.sourceFile(ctx, p) {
 					return true
@@ -302,7 +317,7 @@ func (sh *Shell) startup(ctx context.Context) bool {
 	if sh.opts.Interactive && !sh.opts.NoRC {
 		rc := sh.opts.RCFile
 		if rc == "" {
-			rc = filepath.Join(home, ".bshrc")
+			rc = filepath.Join(ConfigDir(), "bshrc")
 		}
 		return sh.sourceFile(ctx, rc)
 	}

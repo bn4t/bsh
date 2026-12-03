@@ -19,10 +19,10 @@ const usage = `usage: bsh [options] [script [args...]]
 options:
   -c command     run command and exit
   -i             force an interactive shell
-  -l, --login    act as a login shell (source /etc/profile and ~/.profile)
+  -l, --login    act as a login shell (source /etc/profile and ~/.config/bsh/profile)
   -s             read commands from standard input
-  --norc         don't read ~/.bshrc
-  --rcfile FILE  read FILE instead of ~/.bshrc
+  --norc         don't read ~/.config/bsh/bshrc
+  --rcfile FILE  read FILE instead of ~/.config/bsh/bshrc
   --nohistory    don't record or load history
   --version      print the version and exit
   -h, --help     show this help
