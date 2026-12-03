@@ -300,9 +300,20 @@ type Runner struct {
 	// then looked up as external commands like bash does.
 	disabledBuiltins map[string]bool
 
-	// Fake signal callbacks
-	callbackErr  string
-	callbackExit string
+	// traps holds the commands set with the trap builtin, by condition.
+	traps map[string]trap
+	// parentTraps are the traps of the shell a subshell was started from,
+	// listed by trap until the subshell sets its own.
+	parentTraps map[string]trap
+	// sigs receives the signals which have traps.
+	sigs *sigTraps
+	// frame identifies the current function call, and nextFrame the last
+	// one handed out, for RETURN traps.
+	frame, nextFrame uint64
+	// curCmd is the simple command being run, for BASH_COMMAND.
+	curCmd syntax.Command
+	// subshellLevel counts nested subshells, for BASH_SUBSHELL.
+	subshellLevel int
 }
 
 // exitStatus holds the state of the shell after running one command.
@@ -1029,6 +1040,8 @@ var posixOptsTable = [...]posixOpt{
 	{'u', "nounset"},
 	{'x', "xtrace"},
 	{' ', "pipefail"},
+	{'E', "errtrace"},
+	{'T', "functrace"},
 }
 
 var bashOptsTable = [...]bashOpt{
@@ -1162,6 +1175,8 @@ const (
 	optNoUnset
 	optXTrace
 	optPipeFail
+	optErrTrace
+	optFuncTrace
 
 	// These correspond to indexes (offset by the above seven items) of
 	// supported options in [bashOptsTable]
@@ -1448,12 +1463,13 @@ func (r *Runner) Run(ctx context.Context, node syntax.Node) error {
 	if group != nil {
 		r.finishForegroundJob(ctx, group, node)
 	}
+	r.runPendingTraps(ctx)
 	// A bare Command bypasses stmt, which normally updates lastExit.
 	r.lastExit = r.exit
 	// Running an entire file implies an exit; a statement or command
 	// only exits the shell via the exit builtin, errexit, and so on.
 	if _, ok := node.(*syntax.File); ok || (r.exit.exiting && !r.exit.discarding) {
-		r.trapCallback(ctx, r.callbackExit, "exit")
+		r.runTrap(ctx, r.traps["EXIT"].cmd, "EXIT")
 		if len(r.keptFiles) > 0 {
 			r.closeKeptFiles()
 			r.stdin, r.stdout, r.stderr = r.origStdin, r.origStdout, r.origStderr
@@ -1580,6 +1596,12 @@ func (r *Runner) subshell(background bool) *Runner {
 		filename:             r.filename,
 		inFunc:               r.inFunc,
 		funcStack:            slices.Clip(r.funcStack),
+		traps:                r.subshellTraps(),
+		parentTraps:          r.trapsToList(),
+		frame:                r.frame,
+		nextFrame:            r.nextFrame,
+		curCmd:               r.curCmd,
+		subshellLevel:        r.subshellLevel + 1,
 		fds:                  r.fds,
 		funcLines:            slices.Clip(r.funcLines),
 		pipeStatus:           slices.Clone(r.pipeStatus),

@@ -8,10 +8,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/bn4t/bsh/internal/sh/syntax"
 )
@@ -219,7 +221,7 @@ func (r *Runner) disownBuiltin(args []string) exitStatus {
 	return exit
 }
 
-func (r *Runner) killBuiltin(args []string) exitStatus {
+func (r *Runner) killBuiltin(ctx context.Context, args []string) exitStatus {
 	sig := syscall.SIGTERM
 	if len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' {
 		opt := args[0][1:]
@@ -273,9 +275,20 @@ func (r *Runner) killBuiltin(args []string) exitStatus {
 	for _, arg := range args {
 		// A process ID, or a process group as a negative number.
 		if pid, err := strconv.Atoi(arg); err == nil {
+			before := signalsCaught.Load()
 			if err := sendSignal(pid, sig); err != nil {
 				r.errf("kill: (%d) - %v\n", pid, err)
 				exit.code = 1
+			} else if pid == os.Getpid() || pid == 0 {
+				if !awaitOwnSignal(syscall.Signal(sig), before) && !r.interactive &&
+					(sig == syscall.SIGINT || sig == syscall.SIGTERM) {
+					// Without a trap, the signal ends a script: don't run
+					// the next command meanwhile.
+					select {
+					case <-ctx.Done():
+					case <-time.After(200 * time.Millisecond):
+					}
+				}
 			}
 			continue
 		}

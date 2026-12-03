@@ -210,6 +210,13 @@ func (sh *Shell) runScript(ctx context.Context, r io.Reader, label string) int {
 		return 2
 	}
 	err := sh.runner.Run(ctx, file)
+	var sig fatalSignal
+	if errors.As(context.Cause(ctx), &sig) {
+		// Like bash, the EXIT trap still runs, which the cancelled
+		// context prevented.
+		sh.runExitTrap()
+		return 128 + int(sig) // like a shell killed by the signal
+	}
 	reportError(err)
 	return exitStatus(err)
 }
@@ -254,16 +261,45 @@ func (sh *Shell) runExitTrap() {
 // RunString runs a -c command string non-interactively and returns the
 // exit status.
 func (sh *Shell) RunString(src string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	defer stop()
 	return sh.runScript(ctx, strings.NewReader(src), "-c")
 }
 
 // RunReader runs a script from r non-interactively.
 func (sh *Shell) RunReader(r io.Reader, label string) int {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signalContext()
 	defer stop()
 	return sh.runScript(ctx, r, label)
+}
+
+// fatalSignal is the cause of a script's context being cancelled by a
+// signal, for its exit status.
+type fatalSignal syscall.Signal
+
+func (s fatalSignal) Error() string { return syscall.Signal(s).String() }
+
+// signalContext returns a context cancelled when the shell gets SIGINT or
+// SIGTERM, so that programs are stopped and the EXIT trap runs, unless a
+// trap set in the script handles the signal.
+func signalContext() (context.Context, func()) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	ch := make(chan os.Signal, 2)
+	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		for sig := range ch {
+			if interp.SignalTrapped(sig) {
+				continue
+			}
+			cancel(fatalSignal(sig.(syscall.Signal)))
+			return
+		}
+	}()
+	return ctx, func() {
+		signal.Stop(ch)
+		close(ch)
+		cancel(nil)
+	}
 }
 
 // sourceFile runs a startup file if it exists, and reports whether it ran exit.

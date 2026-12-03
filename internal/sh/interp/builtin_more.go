@@ -48,16 +48,32 @@ func (r *Runner) waitNext(ctx context.Context, specs []string, next bool, pidVar
 		return exitStatus{code: 127}
 	}
 	cases := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
+	var wake chan struct{}
+	if r.sigs != nil {
+		wake = r.sigs.wake
+	}
+	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(wake)})
 	for _, bg := range jobs {
 		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(bg.done)})
 	}
-	chosen, _, _ := reflect.Select(cases)
+	var chosen int
+	for {
+		if sig, ok := r.trappedSignal(); ok {
+			return exitStatus{code: uint8(128 + int(sig))}
+		}
+		if chosen, _, _ = reflect.Select(cases); chosen != 1 {
+			break
+		}
+	}
+	if sig, ok := r.trappedSignal(); ok {
+		return exitStatus{code: uint8(128 + int(sig))} // the signal came first
+	}
 	if chosen == 0 {
 		var exit exitStatus
 		exit.fatal(ctx.Err())
 		return exit
 	}
-	bg := jobs[chosen-1]
+	bg := jobs[chosen-2]
 	bg.hidden = true
 	if pidVar != "" {
 		r.setVarString(pidVar, r.bgProcID(bg))

@@ -2047,6 +2047,21 @@ read -r l <err; echo "$l"`,
 	{"declare -i n=5; n+=2; n+=3*2; echo $n", "13\n"},
 	{"declare -l l=ABC; declare -u u=abc; echo $l $u", "abc ABC\n"},
 	{"shopt -s extglob; x=foo.txt.txt; echo ${x%%+(.txt)}", "foo\n"},
+	// bsh: traps
+	{"g(){ trap 'echo ret-g' RETURN; echo in-g; }; g; echo after", "in-g\nret-g\nafter\n"},
+	{"f(){ return 3; }; trap 'echo ret' RETURN; f; echo $?", "3\n"},
+	{"trap 'echo dbg $BASH_COMMAND' DEBUG; x=1; echo hi", "dbg x=1\ndbg echo hi\nhi\n"},
+	{"trap 'echo E $BASH_COMMAND' ERR; f(){ false; echo in; }; f; echo done", "in\ndone\n"},
+	{"set -E; trap 'echo E' ERR; f(){ false; echo in; }; f", "E\nin\n"},
+	{"trap 'echo e; exit 5' ERR; false; echo after", "e\nexit status 5"},
+	{"trap 'exit 3' EXIT; true", "exit status 3"},
+	{"trap 'echo got INT' INT; kill -INT $$; echo after", "got INT\nafter\n"},
+	{"trap 'echo usr1' USR1; sleep 5 & p=$!; (sleep 0.1; kill -USR1 $$) & wait $p; echo wait=$?; kill $p", "usr1\nwait=158\n"},
+	{"trap '' INT; kill -INT $$; echo survived", "survived\n"},
+	{"trap 'echo x' INT TERM; trap; trap - INT; trap -p", "trap -- 'echo x' SIGINT\ntrap -- 'echo x' SIGTERM\ntrap -- 'echo x' SIGTERM\n"},
+	{"trap 'echo sub' INT; (trap); echo $(trap -p INT | wc -l)", "trap -- 'echo sub' SIGINT\n1\n"},
+	{"trap x FOO", "trap: FOO: invalid signal specification\nexit status 1 #JUSTERR"},
+	{"echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL))", "0\n1\n2\n"},
 	// bsh: wait -n
 	{"sleep 0.2 & (exit 3) & wait -n; echo $?", "3\n"},
 	{
@@ -3343,6 +3358,8 @@ set +o noglob
 set +o nounset
 set +o xtrace
 set +o pipefail
+set +o errtrace
+set +o functrace
  #IGNORE`,
 	},
 	{`set - foobar; echo $@; set -; echo $@`, "foobar\nfoobar\n"},
@@ -3746,12 +3763,11 @@ done <<< 2`,
 	{"trap 'echo on_err' ERR; false || true; echo OK", "OK\n"},
 	{"trap 'echo at_exit' EXIT; trap - EXIT; echo OK", "OK\n"},
 	{"set -e; trap 'echo A' ERR EXIT; false; echo FAIL", "A\nA\nexit status 1"},
-	{"trap 'foobar' UNKNOWN", "trap: UNKNOWN: invalid signal specification\nexit status 2 #JUSTERR"},
-	// TODO: our builtin appears to not receive the piped bytes?
-	// {"trap 'echo on_err' ERR; trap | grep -q '.*echo on_err.*'", "trap -- \"echo on_err\" ERR\n"},
+	{"trap 'foobar' UNKNOWN", "trap: UNKNOWN: invalid signal specification\nexit status 1 #JUSTERR"},
+	{"trap 'echo on_err' ERR; trap | grep 'echo on_err'", "trap -- 'echo on_err' ERR\n"},
 	{"trap 'false' ERR EXIT; false", "exit status 1"},
 	// A parse error in one trap callback must not disable later ones.
-	{"trap '(' ERR; false; trap 'echo ok' ERR; false; :", "errortrap: error trap:1:1: `(` must be followed by a statement list\nok\n #IGNORE"},
+	{"trap '(' ERR; false; trap 'echo ok' ERR; false; :", "trap: ERR trap:1:1: `(` must be followed by a statement list\nok\n #IGNORE"},
 	// On entry to a trap, "$?" is the status of the command which triggered it.
 	{"trap 'echo err $?' ERR; false; echo after $?", "err 1\nafter 1\n"},
 	{"trap 'echo exit $?' EXIT; false", "exit 1\nexit status 1"},

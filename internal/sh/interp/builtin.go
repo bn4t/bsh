@@ -212,7 +212,7 @@ dispatch:
 	case "jobs":
 		return r.jobsBuiltin(args)
 	case "kill":
-		return r.killBuiltin(args)
+		return r.killBuiltin(ctx, args)
 	case "disown":
 		return r.disownBuiltin(args)
 	case "fg":
@@ -514,14 +514,14 @@ dispatch:
 			// Note that "wait" without arguments always returns exit status zero.
 			for i := range r.bgProcs {
 				if bg := &r.bgProcs[i]; !bg.hidden {
-					if !waitDone(ctx, bg.done, &exit) {
+					if !r.waitTrapped(ctx, bg.done, &exit) {
 						return exit
 					}
 					bg.hidden = true
 				}
 			}
 			for _, done := range r.pipeProcSubsts {
-				if !waitDone(ctx, done, &exit) {
+				if !r.waitTrapped(ctx, done, &exit) {
 					return exit
 				}
 			}
@@ -538,7 +538,7 @@ dispatch:
 			} else if bg, _ = r.lookupBgProc(arg); bg == nil {
 				return failf(1, "wait: pid %s is not a child of this shell\n", arg)
 			}
-			if !waitDone(ctx, bg.done, &exit) {
+			if !r.waitTrapped(ctx, bg.done, &exit) {
 				return exit
 			}
 			exit = *bg.exit
@@ -1204,50 +1204,7 @@ dispatch:
 		}
 
 	case "trap":
-		fp := flagParser{remaining: args}
-		callback := "-"
-		for fp.more() {
-			switch flag := fp.flag(); flag {
-			case "-l", "-p":
-				return failf(2, "trap: %q: NOT IMPLEMENTED flag\n", flag)
-			default:
-				r.errf("trap: %q: invalid option\n", flag)
-				r.errf("trap: usage: trap [-lp] [[arg] signal_spec ...]\n")
-				exit.code = 2
-				return exit
-			}
-		}
-		args := fp.args()
-		switch len(args) {
-		case 0:
-			// Print non-default signals
-			if r.callbackExit != "" {
-				r.outf("trap -- %q EXIT\n", r.callbackExit)
-			}
-			if r.callbackErr != "" {
-				r.outf("trap -- %q ERR\n", r.callbackErr)
-			}
-		case 1:
-			// assume it's a signal, the default will be restored
-		default:
-			callback = args[0]
-			args = args[1:]
-		}
-		// For now, treat both empty and - the same since ERR and EXIT have no
-		// default callback.
-		if callback == "-" {
-			callback = ""
-		}
-		for _, arg := range args {
-			switch arg {
-			case "ERR":
-				r.callbackErr = callback
-			case "EXIT":
-				r.callbackExit = callback
-			default:
-				return failf(2, "trap: %s: invalid signal specification\n", arg)
-			}
-		}
+		return r.trapBuiltin(args)
 
 	case "readarray", "mapfile":
 		dropDelim := false

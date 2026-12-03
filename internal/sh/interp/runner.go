@@ -391,6 +391,12 @@ func (r *Runner) stmt(ctx context.Context, st *syntax.Stmt) {
 	if r.stop(ctx) {
 		return
 	}
+	if r.sigs != nil && r.sigs.any.Load() {
+		r.runPendingTraps(ctx)
+		if r.stop(ctx) {
+			return
+		}
+	}
 	if r.stmtDepth >= maxStmtDepth {
 		r.exit.fatal(fmt.Errorf("statement nesting is deeper than %d levels", maxStmtDepth))
 		return
@@ -636,7 +642,9 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 	} else if r.exit.discarding {
 		// Abandoning the current commands skips the ERR trap.
 	} else if !r.exit.ok() && !r.noErrExit {
-		r.trapCallback(ctx, r.callbackErr, "error")
+		if cmd, ok := r.trapApplies("ERR", optErrTrace); ok {
+			r.runTrap(ctx, cmd, "ERR")
+		}
 		// If the "errexit" option is set and a command failed, exit the shell. Exceptions:
 		//
 		//   conditions (if <cond>, while <cond>, etc)
@@ -683,6 +691,14 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 
 	tracingEnabled := r.opts[optXTrace]
 	trace := r.tracer()
+
+	switch cm.(type) {
+	case *syntax.CallExpr, *syntax.TestClause, *syntax.ArithmCmd, *syntax.DeclClause, *syntax.LetClause:
+		r.debugTrap(ctx, cm)
+		if r.stop(ctx) {
+			return
+		}
+	}
 
 	switch cm := cm.(type) {
 	case *syntax.Block:
@@ -1349,30 +1365,6 @@ func declMatches(vr expand.Variable, modes []string, valType string) bool {
 	return false
 }
 
-func (r *Runner) trapCallback(ctx context.Context, callback, name string) {
-	if callback == "" {
-		return // nothing to do
-	}
-	if r.handlingTrap {
-		return // don't recurse, as that could lead to cycles
-	}
-	r.handlingTrap = true
-	defer func() { r.handlingTrap = false }()
-
-	p := syntax.NewParser()
-	// TODO: do this parsing when "trap" is called?
-	file, err := p.Parse(strings.NewReader(callback), name+" trap")
-	if err != nil {
-		r.errf(name+"trap: %v\n", err)
-		// ignore errors in the callback
-		return
-	}
-	oldExit, oldLastExit := r.exit, r.lastExit
-	r.lastExit = r.exit
-	r.scriptStmts(ctx, file.Stmts)
-	r.exit, r.lastExit = oldExit, oldLastExit // traps on EXIT or ERR should not modify the result
-}
-
 // pipeElem runs a pipeline element holding its end of the pipe,
 // which a nested pipeline hands to its last element.
 func (r *Runner) pipeElem(ctx context.Context, st *syntax.Stmt, end io.Closer, handed []*stmtHold) {
@@ -1769,7 +1761,19 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		origEnv := r.writeEnv
 		r.writeEnv = &overlayEnviron{parent: r.writeEnv, kind: scopeFunc}
 
+		oldFrame := r.frame
+		r.nextFrame++
+		r.frame = r.nextFrame
+		if cmd, ok := r.trapApplies("DEBUG", optFuncTrace); ok && r.opts[optFuncTrace] {
+			r.runTrap(ctx, cmd, "DEBUG") // set -T: also on entering the function
+		}
+
 		r.stmt(ctx, body)
+
+		if t, ok := r.traps["RETURN"]; ok && t.cmd != "" && (t.frame == r.frame || r.opts[optFuncTrace]) {
+			r.runTrap(ctx, t.cmd, "RETURN")
+		}
+		r.frame = oldFrame
 
 		r.writeEnv = origEnv
 

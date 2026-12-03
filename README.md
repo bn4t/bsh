@@ -119,7 +119,9 @@ Beyond the basics, bsh supports: file descriptors above 2 (`exec 3>&1`,
 `{fd}>file`, `N<>file`, `>|`, `read -u`), `printf -v`/`%q`/`%(fmt)T`,
 `PIPESTATUS`, `FUNCNAME`, `BASHPID`, `SECONDS`, `EPOCHREALTIME`,
 `declare -i/-l/-u`, extglob in parameter expansions, `wait -n`, `read -t`,
-`caller`, `ulimit`, `command_not_found_handle`, and programmable completion
+`caller`, `ulimit`, `command_not_found_handle`, traps on signals and on
+`EXIT`, `ERR`, `DEBUG` and `RETURN` (with `BASH_COMMAND`, `set -E`/`-T`, and
+`wait` interrupted by a trapped signal), and programmable completion
 (`complete -F func / -W words / -A action`, `compgen`, `compopt`, with
 `COMP_WORDS`, `COMP_CWORD`, `COMP_LINE` and `COMPREPLY`). `BASH_VERSION` reports 5.2
 so that scripts checking for bash run.
@@ -155,8 +157,7 @@ internal/history/          SQLite store, search, suggestions, bash/zsh import
 ## Known limitations
 
 - Some bash builtins aren't implemented yet (`bind`, `fc`, `coproc`, parts
-  of `shopt`), nor `DEBUG`/`RETURN` traps. `complete -D/-E/-I` are accepted
-  but ignored.
+  of `shopt`). `complete -D/-E/-I` are accepted but ignored.
 - A job stopped with `Ctrl‑Z` while a shell function or loop runs only stops
   the program; the rest of the function or loop is abandoned rather than
   resumable with `fg`.

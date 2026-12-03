@@ -349,6 +349,16 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getpid())
 	case "PPID":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getppid())
+	case "BASH_COMMAND":
+		vr.Kind, vr.Str = expand.String, r.bashCommand()
+	case "BASH_SUBSHELL":
+		vr.Kind, vr.Str = expand.String, strconv.Itoa(r.subshellLevel)
+	case "BASH_LINENO":
+		vr.Kind = expand.Indexed
+		vr.List = []string{}
+		for i := len(r.funcLines) - 1; i >= 0; i-- {
+			vr.List = append(vr.List, strconv.Itoa(int(r.funcLines[i])))
+		}
 	case "BASHPID":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getpid())
 	case "PIPESTATUS":
