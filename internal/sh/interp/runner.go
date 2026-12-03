@@ -1004,6 +1004,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			break
 		}
 		r.setFunc(cm.Name.Value, cm.Body)
+		r.defFiles.Store(cm.Body, r.currentFile())
 	case *syntax.ArithmCmd:
 		if cm.Unsigned { // mksh's ((# expr))
 			r.unsupported()
@@ -1758,6 +1759,9 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		r.inFunc = true
 		r.funcStack = append(r.funcStack, name)
 		r.funcLines = append(r.funcLines, pos.Line())
+		defFile, _ := r.defFiles.Load(body)
+		file, _ := defFile.(string)
+		r.funcFiles = append(r.funcFiles, file)
 
 		// Functions run in a nested scope.
 		origEnv := r.writeEnv
@@ -1783,6 +1787,7 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		r.inFunc = oldInFunc
 		r.funcStack = r.funcStack[:len(r.funcStack)-1]
 		r.funcLines = r.funcLines[:len(r.funcLines)-1]
+		r.funcFiles = r.funcFiles[:len(r.funcFiles)-1]
 		r.callDepth--
 		r.exit.returning = false
 		return

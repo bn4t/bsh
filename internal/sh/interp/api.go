@@ -181,13 +181,20 @@ type Runner struct {
 	// >0 to break or continue out of N enclosing loops
 	breakEnclosing, contnEnclosing int
 
-	inLoop       bool
-	inFunc       bool
-	funcStack    []string        // names of the functions being called, innermost last
-	fds          map[int]extraFD // descriptors 3 and up; copied on write
-	funcLines    []uint          // the lines they were called from, for caller
-	pipeStatus   []int           // exit codes of the last pipeline, for PIPESTATUS
-	secondsBase  time.Time       // when SECONDS was zero; zero means shell start
+	inLoop    bool
+	inFunc    bool
+	funcStack []string        // names of the functions being called, innermost last
+	fds       map[int]extraFD // descriptors 3 and up; copied on write
+	funcLines []uint          // the lines they were called from, for caller
+	funcFiles []string        // the files they were defined in, for BASH_SOURCE
+
+	// mainFile is the script being run, the bottom of BASH_SOURCE; empty
+	// for -c, standard input and interactive shells.
+	mainFile string
+	// defFiles records the file each function body was defined in.
+	defFiles     *sync.Map
+	pipeStatus   []int     // exit codes of the last pipeline, for PIPESTATUS
+	secondsBase  time.Time // when SECONDS was zero; zero means shell start
 	inSource     bool
 	handlingTrap bool // whether we're currently in a trap callback
 
@@ -1015,6 +1022,11 @@ func (r *Runner) shopt(name string) bool {
 	return opt != nil && *opt
 }
 
+// SetMainFile sets the path of the script being run, which BASH_SOURCE
+// and FUNCNAME report at the bottom of the stack, like bash does for
+// scripts but not for -c strings or standard input.
+func (r *Runner) SetMainFile(path string) { r.mainFile = path }
+
 // Shopt reports whether a bash option set with shopt is on, such as
 // autocd, which the interactive shell implements.
 func (r *Runner) Shopt(name string) bool { return r.shopt(name) }
@@ -1268,6 +1280,8 @@ func (r *Runner) Reset() {
 		customBuiltins:       r.customBuiltins,
 		holds:                r.holds, // only set mid-statement, for a nested shell
 		hash:                 &hashTable{},
+		defFiles:             &sync.Map{},
+		mainFile:             r.mainFile,
 
 		// These can be set by functions like [Dir] or [Params], but
 		// builtins can overwrite them; reset the fields to whatever the
@@ -1618,6 +1632,9 @@ func (r *Runner) subshell(background bool) *Runner {
 		hash:                 r.hash,
 		fds:                  r.fds,
 		funcLines:            slices.Clip(r.funcLines),
+		funcFiles:            slices.Clip(r.funcFiles),
+		mainFile:             r.mainFile,
+		defFiles:             r.defFiles,
 		pipeStatus:           slices.Clone(r.pipeStatus),
 		secondsBase:          r.secondsBase,
 		inSource:             r.inSource,

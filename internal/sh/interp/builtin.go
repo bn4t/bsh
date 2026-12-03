@@ -710,7 +710,18 @@ dispatch:
 		// parameters.
 		r.sourceSetParams = false
 		r.inSource = true // know that we're inside a sourced script.
+		// Like bash, a sourced file is a frame named "source".
+		r.funcStack = append(r.funcStack, "source")
+		r.funcLines = append(r.funcLines, pos.Line())
+		shown := path // as BASH_SOURCE: as written, unless found in PATH
+		if strings.ContainsRune(args[0], '/') || path == filepath.Join(r.Dir, args[0]) {
+			shown = args[0]
+		}
+		r.funcFiles = append(r.funcFiles, shown)
 		r.scriptStmts(ctx, file.Stmts)
+		r.funcStack = r.funcStack[:len(r.funcStack)-1]
+		r.funcLines = r.funcLines[:len(r.funcLines)-1]
+		r.funcFiles = r.funcFiles[:len(r.funcFiles)-1]
 
 		// If we modified the parameters and the sourced file didn't
 		// explicitly set them, we restore the old ones.

@@ -209,6 +209,9 @@ func (sh *Shell) runScript(ctx context.Context, r io.Reader, label string) int {
 	if !ok {
 		return 2
 	}
+	if label != "-c" && label != "" {
+		sh.runner.SetMainFile(label) // a script file, for BASH_SOURCE
+	}
 	err := sh.runner.Run(ctx, file)
 	var sig fatalSignal
 	if errors.As(context.Cause(ctx), &sig) {
@@ -284,6 +287,12 @@ func (s fatalSignal) Error() string { return syscall.Signal(s).String() }
 // trap set in the script handles the signal.
 func signalContext() (context.Context, func()) {
 	ctx, cancel := context.WithCancelCause(context.Background())
+	// A signal which a trap ignored and then reset ends the script too.
+	interp.SetDefaultSignalHandler(func(sig os.Signal) {
+		if ss, ok := sig.(syscall.Signal); ok {
+			cancel(fatalSignal(ss))
+		}
+	})
 	ch := make(chan os.Signal, 2)
 	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
 	go func() {
@@ -296,6 +305,7 @@ func signalContext() (context.Context, func()) {
 		}
 	}()
 	return ctx, func() {
+		interp.SetDefaultSignalHandler(nil)
 		signal.Stop(ch)
 		close(ch)
 		cancel(nil)

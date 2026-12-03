@@ -102,8 +102,11 @@ func (r *Runner) callerBuiltin(args []string) exitStatus {
 	if i := depth - 2 - n; i >= 0 {
 		caller = r.funcStack[i]
 	}
-	file := r.filename
-	if file == "" || file == "bsh" {
+	file := r.mainFile
+	if i := depth - 2 - n; i >= 0 {
+		file = r.funcFiles[i]
+	}
+	if file == "" {
 		file = "main"
 	}
 	if withFunc {

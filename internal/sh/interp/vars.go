@@ -354,10 +354,24 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 	case "BASH_SUBSHELL":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(r.subshellLevel)
 	case "BASH_LINENO":
-		vr.Kind = expand.Indexed
-		vr.List = []string{}
-		for i := len(r.funcLines) - 1; i >= 0; i-- {
-			vr.List = append(vr.List, strconv.Itoa(int(r.funcLines[i])))
+		if len(r.funcLines) > 0 || r.mainFile != "" {
+			vr.Kind = expand.Indexed
+			vr.List = []string{}
+			for i := len(r.funcLines) - 1; i >= 0; i-- {
+				vr.List = append(vr.List, strconv.Itoa(int(r.funcLines[i])))
+			}
+			if r.mainFile != "" {
+				vr.List = append(vr.List, "0")
+			}
+		}
+	case "BASH_SOURCE":
+		if len(r.funcFiles) > 0 || r.mainFile != "" {
+			vr.Kind = expand.Indexed
+			vr.List = slices.Clone(r.funcFiles)
+			slices.Reverse(vr.List)
+			if r.mainFile != "" {
+				vr.List = append(vr.List, r.mainFile)
+			}
 		}
 	case "BASHPID":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getpid())
@@ -370,10 +384,11 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 			vr.List = []string{strconv.Itoa(int(r.lastExit.code))}
 		}
 	case "FUNCNAME":
-		if len(r.funcStack) > 0 {
+		// Set while a function runs, including the "source" frames.
+		if slices.ContainsFunc(r.funcStack, func(n string) bool { return n != "source" }) {
 			vr.Kind, vr.List = expand.Indexed, slices.Clone(r.funcStack)
 			slices.Reverse(vr.List)
-			if r.filename != "" && r.filename != "bsh" {
+			if r.mainFile != "" {
 				vr.List = append(vr.List, "main") // like bash, in scripts
 			}
 		}

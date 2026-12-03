@@ -280,7 +280,7 @@ func (r *Runner) killBuiltin(ctx context.Context, args []string) exitStatus {
 				r.errf("kill: (%d) - %v\n", pid, err)
 				exit.code = 1
 			} else if pid == os.Getpid() || pid == 0 {
-				if !awaitOwnSignal(syscall.Signal(sig), before) && !r.interactive &&
+				if !r.awaitOwnSignal(syscall.Signal(sig), before) && !r.interactive &&
 					(sig == syscall.SIGINT || sig == syscall.SIGTERM) {
 					// Without a trap, the signal ends a script: don't run
 					// the next command meanwhile.
