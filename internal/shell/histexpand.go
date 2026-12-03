@@ -15,7 +15,8 @@ import (
 // designators like !$, !^, !*, !!:2 and !!:1-3, modifiers :h :t :r :e,
 // and ^old^new. It reports whether the line changed.
 func (sh *Shell) expandHistory(line string) (string, bool, error) {
-	if sh.hist == nil || (!strings.Contains(line, "!") && !strings.HasPrefix(line, "^")) {
+	if sh.hist == nil || !sh.runner.Option("histexpand") ||
+		(!strings.Contains(line, "!") && !strings.HasPrefix(line, "^")) {
 		return line, false, nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)

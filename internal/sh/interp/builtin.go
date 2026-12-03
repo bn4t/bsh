@@ -1148,8 +1148,8 @@ dispatch:
 				break
 			}
 			if posixOpts {
-				for i, opt := range &posixOptsTable {
-					r.printOptLine(opt.name, r.opts[i], true)
+				for _, i := range posixOptOrder {
+					r.printOptLine(posixOptsTable[i].name, r.opts[i], true)
 				}
 			} else {
 				// Sorted by name like bash, at its shopt width.

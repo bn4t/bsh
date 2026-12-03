@@ -191,6 +191,8 @@ type Runner struct {
 	// mainFile is the script being run, the bottom of BASH_SOURCE; empty
 	// for -c, standard input and interactive shells.
 	mainFile string
+	// invocationFlags end $-: "c" for -c, "s" for commands from stdin.
+	invocationFlags string
 	// defFiles records the file each function body was defined in.
 	defFiles     *sync.Map
 	pipeStatus   []int     // exit codes of the last pipeline, for PIPESTATUS
@@ -522,6 +524,9 @@ func New(opts ...RunnerOption) (*Runner, error) {
 	}
 	r.dirStack = r.dirBootstrap[:0]
 	// turn "on" the default Bash options
+	for i, opt := range &posixOptsTable {
+		r.opts[i] = opt.on
+	}
 	for i, opt := range bashOptsTable {
 		r.opts[len(posixOptsTable)+i] = opt.defaultState
 	}
@@ -733,13 +738,14 @@ func Params(args ...string) RunnerOption {
 			}
 			value := fp.value()
 			if value == "" && enable {
-				for i, opt := range &posixOptsTable {
-					r.printOptLine(opt.name, r.opts[i], true)
+				for _, i := range posixOptOrder {
+					r.printOptLine(posixOptsTable[i].name, r.opts[i], true)
 				}
 				continue
 			}
 			if value == "" && !enable {
-				for i, opt := range &posixOptsTable {
+				for _, i := range posixOptOrder {
+					opt := posixOptsTable[i]
 					setFlag := "+o"
 					if r.opts[i] {
 						setFlag = "-o"
@@ -1003,8 +1009,21 @@ func (r *Runner) posixOptFlags() string {
 			flags = append(flags, opt.flag)
 		}
 	}
-	slices.Sort(flags) // posixOptsTable is sorted by name rather than by flag
-	return string(flags)
+	if r.interactive {
+		flags = append(flags, 'i')
+	}
+	// Like bash: lowercase flags, then uppercase ones, each sorted.
+	slices.SortFunc(flags, func(a, b byte) int {
+		al, bl := a >= 'a', b >= 'a'
+		if al != bl {
+			if al {
+				return -1
+			}
+			return 1
+		}
+		return int(a) - int(b)
+	})
+	return string(flags) + r.invocationFlags
 }
 
 func (r *Runner) posixOptByFlag(flag byte) *bool {
@@ -1021,6 +1040,24 @@ func (r *Runner) shopt(name string) bool {
 	opt, _ := r.bashOptByName(name)
 	return opt != nil && *opt
 }
+
+// Option reports whether a set -o option is on, like "histexpand".
+func (r *Runner) Option(name string) bool {
+	opt := r.posixOptByName(name)
+	return opt != nil && *opt
+}
+
+// SetOption turns a set -o option on or off, like the shell does for
+// "monitor" and "histexpand" when it is interactive.
+func (r *Runner) SetOption(name string, on bool) {
+	if opt := r.posixOptByName(name); opt != nil {
+		*opt = on
+	}
+}
+
+// SetInvocationFlags sets the flags $- ends with, which describe how the
+// shell was started: "c" for a -c string, "s" when reading standard input.
+func (r *Runner) SetInvocationFlags(flags string) { r.invocationFlags = flags }
 
 // SetMainFile sets the path of the script being run, which BASH_SOURCE
 // and FUNCNAME report at the bottom of the stack, like bash does for
@@ -1047,6 +1084,7 @@ type runnerOpts [len(posixOptsTable) + len(bashOptsTable)]bool
 type posixOpt struct {
 	flag byte   // one-character flag form for this option; a space if none exists
 	name string // full name of the option
+	on   bool   // bash's default
 }
 
 type bashOpt struct {
@@ -1057,16 +1095,49 @@ type bashOpt struct {
 
 var posixOptsTable = [...]posixOpt{
 	// sorted alphabetically by name
-	{'a', "allexport"},
-	{'e', "errexit"},
-	{'n', "noexec"},
-	{'f', "noglob"},
-	{'u', "nounset"},
-	{'x', "xtrace"},
-	{' ', "pipefail"},
-	{'E', "errtrace"},
-	{'T', "functrace"},
+	{'a', "allexport", false},
+	{'e', "errexit", false},
+	{'n', "noexec", false},
+	{'f', "noglob", false},
+	{'u', "nounset", false},
+	{'x', "xtrace", false},
+	{' ', "pipefail", false},
+	{'E', "errtrace", false},
+	{'T', "functrace", false},
+	// Options bsh keeps but doesn't act on (or not fully), so that scripts
+	// setting them run, from here on.
+	{'B', "braceexpand", true},
+	{' ', "emacs", false},
+	{'h', "hashall", true},
+	{'H', "histexpand", false},
+	{' ', "history", false},
+	{' ', "ignoreeof", false},
+	{' ', "interactive-comments", true},
+	{'k', "keyword", false},
+	{'m', "monitor", false},
+	{'C', "noclobber", false},
+	{' ', "nolog", false},
+	{'b', "notify", false},
+	{'t', "onecmd", false},
+	{'P', "physical", false},
+	{' ', "posix", false},
+	{'p', "privileged", false},
+	{'v', "verbose", false},
+	{' ', "vi", false},
 }
+
+// posixOptOrder lists the indexes of posixOptsTable sorted by name, the
+// order set -o lists them in.
+var posixOptOrder = func() []int {
+	order := make([]int, len(posixOptsTable))
+	for i := range order {
+		order[i] = i
+	}
+	slices.SortFunc(order, func(a, b int) int {
+		return strings.Compare(posixOptsTable[a].name, posixOptsTable[b].name)
+	})
+	return order
+}()
 
 var bashOptsTable = [...]bashOpt{
 	// supported options, sorted alphabetically by name
@@ -1201,6 +1272,24 @@ const (
 	optPipeFail
 	optErrTrace
 	optFuncTrace
+	optBraceExpand
+	optEmacs
+	optHashAll
+	optHistExpand
+	optHistory
+	optIgnoreEOF
+	optInteractiveComments
+	optKeyword
+	optMonitor
+	optNoClobber
+	optNoLog
+	optNotify
+	optOneCmd
+	optPhysical
+	optPosix
+	optPrivileged
+	optVerbose
+	optVi
 
 	// These correspond to indexes (offset by the above seven items) of
 	// supported options in [bashOptsTable]
@@ -1282,6 +1371,7 @@ func (r *Runner) Reset() {
 		hash:                 &hashTable{},
 		defFiles:             &sync.Map{},
 		mainFile:             r.mainFile,
+		invocationFlags:      r.invocationFlags,
 
 		// These can be set by functions like [Dir] or [Params], but
 		// builtins can overwrite them; reset the fields to whatever the
@@ -1635,6 +1725,7 @@ func (r *Runner) subshell(background bool) *Runner {
 		funcFiles:            slices.Clip(r.funcFiles),
 		mainFile:             r.mainFile,
 		defFiles:             r.defFiles,
+		invocationFlags:      r.invocationFlags,
 		pipeStatus:           slices.Clone(r.pipeStatus),
 		secondsBase:          r.secondsBase,
 		inSource:             r.inSource,

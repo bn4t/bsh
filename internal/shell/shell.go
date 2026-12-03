@@ -209,7 +209,12 @@ func (sh *Shell) runScript(ctx context.Context, r io.Reader, label string) int {
 	if !ok {
 		return 2
 	}
-	if label != "-c" && label != "" {
+	switch label {
+	case "-c":
+		sh.runner.SetInvocationFlags("c")
+	case "":
+		sh.runner.SetInvocationFlags("s") // standard input
+	default:
 		sh.runner.SetMainFile(label) // a script file, for BASH_SOURCE
 	}
 	err := sh.runner.Run(ctx, file)
@@ -383,6 +388,10 @@ func (sh *Shell) Interactive() int {
 		// Without job control, nothing could continue a stopped program.
 		signal.Ignore(syscall.SIGTSTP, syscall.SIGTTIN, syscall.SIGTTOU)
 	}
+	// Like bash: $- is "himBHs", and set +H turns history expansion off.
+	sh.runner.SetInvocationFlags("s")
+	sh.runner.SetOption("histexpand", true)
+	sh.runner.SetOption("monitor", sh.jobControl)
 
 	var mu sync.Mutex
 	var cancelCurrent context.CancelFunc

@@ -586,7 +586,7 @@ var runTests = []runTest{
 	{"case $- in *e*) echo yes ;; *) echo no ;; esac", "no\n"},
 	{"set -e; case $- in *e*) echo yes ;; *) echo no ;; esac", "yes\n"},
 	// Bash's $- also holds flags which we don't support, such as h and B.
-	{"set -aefu; echo $-", "aefu\n #IGNORE"},
+	{"set -aefu; echo $-", "aefhuB\n #IGNORE bash adds s when reading stdin"},
 	{"[[ $$ -eq $PPID ]]", "exit status 1"},
 	{"[[ $RANDOM -eq $RANDOM ]]", "exit status 1"}, // 1 in 32k chance of a collision, 0.003%
 	{
@@ -3351,15 +3351,33 @@ read -r l <err; echo "$l"`,
 	{
 		"set -a; set +o",
 		`set -o allexport
+set -o braceexpand
+set +o emacs
 set +o errexit
-set +o noexec
-set +o noglob
-set +o nounset
-set +o xtrace
-set +o pipefail
 set +o errtrace
 set +o functrace
- #IGNORE`,
+set -o hashall
+set +o histexpand
+set +o history
+set +o ignoreeof
+set -o interactive-comments
+set +o keyword
+set +o monitor
+set +o noclobber
+set +o noexec
+set +o noglob
+set +o nolog
+set +o notify
+set +o nounset
+set +o onecmd
+set +o physical
+set +o pipefail
+set +o posix
+set +o privileged
+set +o verbose
+set +o vi
+set +o xtrace
+`,
 	},
 	{`set - foobar; echo $@; set -; echo $@`, "foobar\nfoobar\n"},
 	{

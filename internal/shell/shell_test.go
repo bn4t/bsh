@@ -222,6 +222,7 @@ func TestExpandHistoryLeavesShellSyntax(t *testing.T) {
 	}
 	t.Cleanup(func() { h.Close() })
 	sh.hist = h
+	sh.runner.SetOption("histexpand", true) // as in interactive shells
 	if _, err := sh.hist.Add(context.Background(), history.Entry{Command: "echo previous", Cwd: dir}); err != nil {
 		t.Fatal(err)
 	}

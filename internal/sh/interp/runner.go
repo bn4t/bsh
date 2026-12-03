@@ -1685,6 +1685,12 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, err
 	case syntax.RdrInOut:
 		mode = os.O_RDWR | os.O_CREATE
 	}
+	if r.opts[optNoClobber] && (rd.Op == syntax.RdrOut || rd.Op == syntax.RdrAll) {
+		// set -C: > doesn't truncate an existing regular file; >| does.
+		if info, err := r.stat(ctx, r.absPath(arg)); err == nil && info.Mode().IsRegular() {
+			return nil, fmt.Errorf("%s: cannot overwrite existing file", arg)
+		}
+	}
 	f, err := r.open(ctx, arg, mode, 0o666, false)
 	if err != nil {
 		return nil, err
