@@ -20,7 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"golang.org/x/term"
+	"github.com/bn4t/bsh/internal/term"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/internal"

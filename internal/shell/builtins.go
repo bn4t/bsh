@@ -12,11 +12,10 @@ import (
 	"strings"
 	"time"
 
-	"charm.land/lipgloss/v2"
 	"github.com/bn4t/bsh/internal/sh/interp"
-	"github.com/charmbracelet/x/term"
 
 	"github.com/bn4t/bsh/internal/history"
+	"github.com/bn4t/bsh/internal/term"
 )
 
 // historyHandler implements the history builtin.
@@ -42,7 +41,7 @@ const historyUsage = `usage: history [N]                       show the last N c
        history path                       print the database location`
 
 type histStyles struct {
-	id, date, fail, dir lipgloss.Style
+	id, date, fail, dir term.Style
 }
 
 func newHistStyles(w io.Writer) histStyles {
@@ -51,10 +50,10 @@ func newHistStyles(w io.Writer) histStyles {
 		return histStyles{}
 	}
 	return histStyles{
-		id:   lipgloss.NewStyle().Foreground(lipgloss.Color("8")),
-		date: lipgloss.NewStyle().Foreground(lipgloss.Color("6")),
-		fail: lipgloss.NewStyle().Foreground(lipgloss.Color("1")),
-		dir:  lipgloss.NewStyle().Foreground(lipgloss.Color("4")),
+		id:   term.Gray,
+		date: term.Cyan,
+		fail: term.Red,
+		dir:  term.Blue,
 	}
 }
 

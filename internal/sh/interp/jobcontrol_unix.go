@@ -27,8 +27,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bn4t/bsh/internal/term"
 	"golang.org/x/sys/unix"
-	"golang.org/x/term"
 )
 
 var (

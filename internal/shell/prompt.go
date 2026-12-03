@@ -12,21 +12,21 @@ import (
 	"strings"
 	"time"
 
-	"charm.land/lipgloss/v2"
 	"github.com/bn4t/bsh/internal/sh/interp"
 	"github.com/bn4t/bsh/internal/sh/syntax"
+	"github.com/bn4t/bsh/internal/term"
 )
 
 var (
-	promptDir    = lipgloss.NewStyle().Foreground(lipgloss.Color("4")).Bold(true)
-	promptGit    = lipgloss.NewStyle().Foreground(lipgloss.Color("5"))
-	promptTook   = lipgloss.NewStyle().Foreground(lipgloss.Color("3"))
-	promptFail   = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
-	promptOK     = lipgloss.NewStyle().Foreground(lipgloss.Color("2")).Bold(true)
-	promptBad    = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true)
-	promptHost   = lipgloss.NewStyle().Foreground(lipgloss.Color("6"))
-	promptCont   = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-	promptStatus = lipgloss.NewStyle().Foreground(lipgloss.Color("1")).Bold(true)
+	promptDir    = term.Blue.With(term.Bold)
+	promptGit    = term.Magenta
+	promptTook   = term.Yellow
+	promptFail   = term.Red
+	promptOK     = term.Green.With(term.Bold)
+	promptBad    = term.Red.With(term.Bold)
+	promptHost   = term.Cyan
+	promptCont   = term.Gray
+	promptStatus = term.Red.With(term.Bold)
 )
 
 // asExitStatus extracts an exit status from an interpreter error.

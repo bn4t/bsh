@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 )
@@ -159,9 +160,115 @@ func BenchmarkSuggest(b *testing.B) {
 			s.Suggest(ctx, "g", "/dir/3")
 		}
 	})
+	s.EnableIndex()
+	for !s.ix.ready.Load() {
+		time.Sleep(time.Millisecond)
+	}
+	b.Run("indexed-suggest", func(b *testing.B) {
+		for b.Loop() {
+			s.Suggest(ctx, "git commit -m 'change 1234", "/dir/3")
+		}
+	})
+	b.Run("indexed-suggest-short-prefix", func(b *testing.B) {
+		for b.Loop() {
+			s.Suggest(ctx, "g", "/dir/3")
+		}
+	})
+	b.Run("indexed-suggest-miss", func(b *testing.B) {
+		for b.Loop() {
+			s.Suggest(ctx, "zzz", "/dir/3")
+		}
+	})
 	b.Run("search", func(b *testing.B) {
 		for b.Loop() {
 			s.Search(ctx, Query{Text: "change 99", Dedupe: true, Limit: 50})
 		}
 	})
+}
+
+func TestIndex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "h.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ctx := context.Background()
+	add := func(cmd, cwd string, code int) {
+		t.Helper()
+		if _, err := s.Add(ctx, Entry{Command: cmd, Cwd: cwd, ExitCode: code}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("git status", "/a", 0)
+	add("git stash", "/b", 0)
+	add("git stash pop", "/b", 1)
+	s.EnableIndex()
+	waitReady(t, s)
+	// The index must agree with the database queries it replaces.
+	add("git switch main", "/c", 0) // added after loading
+	for _, tc := range []struct{ prefix, cwd, want string }{
+		{"git s", "/a", "git status"},      // ran here
+		{"git s", "/b", "git stash"},       // ran here and succeeded
+		{"git s", "/z", "git switch main"}, // newest successful
+		{"git stash", "/b", "git stash pop"},
+	} {
+		if got, _ := s.Suggest(ctx, tc.prefix, tc.cwd); got != tc.want {
+			t.Errorf("Suggest(%q, %q) = %q, want %q", tc.prefix, tc.cwd, got, tc.want)
+		}
+	}
+	if _, ok := s.Suggest(ctx, "nope", "/a"); ok {
+		t.Error("suggested for an unknown prefix")
+	}
+	got, _ := s.PrefixMatches(ctx, "git st", 10)
+	if want := []string{"git stash pop", "git stash", "git status"}; !slices.Equal(got, want) {
+		t.Errorf("PrefixMatches = %q, want %q", got, want)
+	}
+
+	// Rows written by another session show up after Refresh.
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	other.Add(ctx, Entry{Command: "git stage -p", Cwd: "/a"})
+	s.Refresh(ctx)
+	if got, _ := s.Suggest(ctx, "git stag", "/a"); got != "git stage -p" {
+		t.Errorf("after Refresh: %q", got)
+	}
+
+	// Deleted commands stop being suggested.
+	s.DeleteCommand(ctx, "git stage -p")
+	waitReady(t, s)
+	if got, _ := s.Suggest(ctx, "git stag", "/a"); got != "" {
+		t.Errorf("after delete: %q", got)
+	}
+}
+
+func waitReady(t *testing.T, s *Store) {
+	t.Helper()
+	for range 500 {
+		if s.ix.ready.Load() {
+			return
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatal("index never loaded")
+}
+
+func BenchmarkIndexLoad(b *testing.B) {
+	s := openTemp(b)
+	tx, _ := s.db.Begin()
+	for i := range 200_000 {
+		tx.Exec(`INSERT INTO history (command, cwd, started_at) VALUES (?, ?, ?)`,
+			fmt.Sprintf("git commit -m 'change %d'", i%50_000), fmt.Sprintf("/dir/%d", i%50), i)
+	}
+	tx.Commit()
+	b.ReportAllocs()
+	for b.Loop() {
+		ix := newIndex()
+		if err := ix.load(context.Background(), s); err != nil {
+			b.Fatal(err)
+		}
+	}
 }

@@ -5,32 +5,34 @@ import (
 	"path/filepath"
 	"strings"
 
-	tea "charm.land/bubbletea/v2"
-	"charm.land/lipgloss/v2"
-	"github.com/charmbracelet/x/ansi"
-
 	"github.com/bn4t/bsh/internal/history"
+	"github.com/bn4t/bsh/internal/term"
 )
 
 var (
-	ghostStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-	menuStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("7"))
-	menuSelStyle   = lipgloss.NewStyle().Reverse(true)
-	dimStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
-	searchLabel    = lipgloss.NewStyle().Foreground(lipgloss.Color("5")).Bold(true)
-	selRowStyle    = lipgloss.NewStyle().Background(lipgloss.Color("236")).Bold(true)
-	matchStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("3")).Bold(true)
-	failStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("1"))
-	selMarkerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("5")).Bold(true)
+	ghostStyle     = term.Gray
+	menuStyle      = term.White
+	menuSelStyle   = term.Reverse
+	dimStyle       = term.Gray
+	searchLabel    = term.Magenta.With(term.Bold)
+	selRowStyle    = term.Style("48;5;236").With(term.Bold)
+	matchStyle     = term.Yellow.With(term.Bold)
+	failStyle      = term.Red
+	selMarkerStyle = term.Magenta.With(term.Bold)
 )
 
-func (m *model) View() tea.View {
-	if m.running || m.exiting {
-		return tea.NewView("")
-	}
+// view renders everything below the output: the prompt and line, and the
+// completion menu or search panel. Rows are separated by newlines and
+// already wrapped to the terminal width; cx, cy is the cursor's position.
+// The final view is the accepted line alone.
+func (m *model) view(final bool) (string, int, int) {
 	var b strings.Builder
-	edit, cx, cy := m.renderEditor(false)
+	edit, cx, cy := m.renderEditor(final)
 	b.WriteString(edit)
+	if final {
+		b.WriteString(m.doneSuffix)
+		return b.String(), cx, cy
+	}
 	switch {
 	case m.search != nil:
 		panel, sx, sy := m.renderSearch()
@@ -41,9 +43,7 @@ func (m *model) View() tea.View {
 		b.WriteString("\n")
 		b.WriteString(m.renderMenu())
 	}
-	v := tea.NewView(b.String())
-	v.Cursor = tea.NewCursor(cx, cy)
-	return v
+	return b.String(), cx, cy
 }
 
 // renderEditor renders prompt + buffer (+ ghost suggestion), wrapped to the
@@ -82,7 +82,7 @@ func (m *model) renderEditor(final bool) (string, int, int) {
 			extra := 0
 			if k := strings.LastIndex(prefix, "\n"); k >= 0 {
 				lastPrefixLine = prefix[k+1:]
-				extra = len(strings.Split(ansi.Hardwrap(prefix[:k], width, true), "\n"))
+				extra = len(strings.Split(term.Wrap(prefix[:k], width), "\n"))
 			}
 			x, y := wrapCursor(lastPrefixLine+plainBefore, width)
 			cx, cy = x, rowsBefore+extra+y
@@ -99,7 +99,7 @@ func (m *model) renderEditor(final bool) (string, int, int) {
 		if i == curLine && !final && curCol == len([]rune(plainLines[i])) {
 			rendered += " " // room for the cursor at the end of the line
 		}
-		wrapped := ansi.Hardwrap(rendered, width, true)
+		wrapped := term.Wrap(rendered, width)
 		rowsBefore += strings.Count(wrapped, "\n") + 1
 		out = append(out, wrapped)
 	}
@@ -112,7 +112,7 @@ func (m *model) renderMenu() string {
 	width := max(m.width, 20)
 	colW := 0
 	for _, cand := range c.cands {
-		colW = max(colW, ansi.StringWidth(cand.Display))
+		colW = max(colW, term.StringWidth(cand.Display))
 	}
 	colW = min(colW+2, width)
 	cols := max(1, width/colW)
@@ -132,11 +132,11 @@ func (m *model) renderMenu() string {
 			if i >= len(c.cands) {
 				break
 			}
-			d := ansi.Truncate(c.cands[i].Display, colW-1, "…")
-			cell := d + strings.Repeat(" ", max(0, colW-ansi.StringWidth(d)))
+			d := term.Truncate(c.cands[i].Display, colW-1, "…")
+			cell := d + strings.Repeat(" ", max(0, colW-term.StringWidth(d)))
 			if i == c.sel {
 				line.WriteString(menuSelStyle.Render(strings.TrimRight(cell, " ")))
-				line.WriteString(strings.Repeat(" ", max(0, colW-ansi.StringWidth(d))))
+				line.WriteString(strings.Repeat(" ", max(0, colW-term.StringWidth(d))))
 			} else {
 				line.WriteString(menuStyle.Render(cell))
 			}
@@ -160,11 +160,11 @@ func (m *model) renderSearch() (string, int, int) {
 		count = itoa(min(s.sel+1, len(s.results))) + "/" + itoa(len(s.results))
 	}
 	header := label + q
-	pad := width - ansi.StringWidth(header) - ansi.StringWidth(count) - 1
+	pad := width - term.StringWidth(header) - term.StringWidth(count) - 1
 	if pad > 0 {
 		header += strings.Repeat(" ", pad) + dimStyle.Render(count)
 	}
-	cx := ansi.StringWidth(label) + ansi.StringWidth(string(s.query[:s.pos]))
+	cx := term.StringWidth(label) + term.StringWidth(string(s.query[:s.pos]))
 
 	rows := m.searchRows()
 	first := 0
@@ -184,13 +184,13 @@ func (m *model) renderSearch() (string, int, int) {
 		if e.Cwd != "" && s.scope != history.ScopeCwd {
 			meta = shortDir(e.Cwd) + "  " + meta
 		}
-		metaW := ansi.StringWidth(meta)
+		metaW := term.StringWidth(meta)
 		avail := width - 4 - metaW
 		if avail < 10 {
 			meta, metaW, avail = "", 0, width-3
 		}
-		cmd = ansi.Truncate(cmd, avail, "…")
-		cmdW := ansi.StringWidth(cmd)
+		cmd = term.Truncate(cmd, avail, "…")
+		cmdW := term.StringWidth(cmd)
 		styledCmd := highlightTerms(cmd, terms)
 		if e.ExitCode != 0 {
 			styledCmd = failStyle.Render("✗ ") + styledCmd
@@ -198,7 +198,7 @@ func (m *model) renderSearch() (string, int, int) {
 		}
 		gap := strings.Repeat(" ", max(1, width-3-cmdW-metaW))
 		if i == s.sel {
-			lines = append(lines, selMarkerStyle.Render("▌ ")+selRowStyle.Render(ansi.Strip(styledCmd))+gap+dimStyle.Render(meta))
+			lines = append(lines, selMarkerStyle.Render("▌ ")+selRowStyle.Render(term.Strip(styledCmd))+gap+dimStyle.Render(meta))
 		} else {
 			lines = append(lines, "  "+styledCmd+gap+dimStyle.Render(meta))
 		}
@@ -249,7 +249,7 @@ func shortDir(dir string) string {
 	if home := homeDir(); home != "" && (dir == home || strings.HasPrefix(dir, home+"/")) {
 		dir = "~" + dir[len(home):]
 	}
-	if ansi.StringWidth(dir) > 24 {
+	if term.StringWidth(dir) > 24 {
 		dir = "…/" + filepath.Base(dir)
 	}
 	return dir

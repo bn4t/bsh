@@ -67,6 +67,30 @@ type Store struct {
 	db       *sql.DB
 	Session  string
 	hostname string
+	ix       *index // nil until EnableIndex
+}
+
+// EnableIndex loads the distinct commands into memory in the background, so
+// that Suggest and PrefixMatches no longer query the database. Interactive
+// shells call it; until it's loaded, lookups use the database.
+func (s *Store) EnableIndex() {
+	s.ix = newIndex()
+	go s.ix.load(context.Background(), s)
+}
+
+// Refresh picks up commands other sessions stored since the last call.
+func (s *Store) Refresh(ctx context.Context) {
+	if s.ix != nil && s.ix.ready.Load() {
+		_ = s.ix.load(ctx, s)
+	}
+}
+
+// reindex reloads the index after rows were deleted.
+func (s *Store) reindex() {
+	if s.ix != nil {
+		s.ix.reset()
+		go s.ix.load(context.Background(), s)
+	}
 }
 
 const schema = `
@@ -148,7 +172,11 @@ func (s *Store) Add(ctx context.Context, e Entry) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err == nil && s.ix != nil {
+		s.ix.add(id, e.Command, e.Cwd, e.ExitCode)
+	}
+	return id, err
 }
 
 // Last returns the most recent command recorded in this session, if any.
@@ -242,6 +270,9 @@ func (s *Store) Suggest(ctx context.Context, prefix, cwd string) (string, bool) 
 	if prefix == "" {
 		return "", false
 	}
+	if s.ix != nil && s.ix.ready.Load() {
+		return s.ix.suggest(prefix, cwd)
+	}
 	lo, hi := prefixRange(prefix)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT command, cwd, exit_code FROM history NOT INDEXED
@@ -279,6 +310,9 @@ func (s *Store) Suggest(ctx context.Context, prefix, cwd string) (string, bool) 
 // PrefixMatches returns distinct commands starting with prefix, newest first.
 // It backs Up/Down history navigation.
 func (s *Store) PrefixMatches(ctx context.Context, prefix string, limit int) ([]string, error) {
+	if s.ix != nil && s.ix.ready.Load() {
+		return s.ix.prefixMatches(prefix, limit), nil
+	}
 	lo, hi := prefixRange(prefix)
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT command FROM history WHERE command >= ? AND command < ?
@@ -309,6 +343,9 @@ func (s *Store) Delete(ctx context.Context, ids ...int64) (int64, error) {
 		c, _ := res.RowsAffected()
 		n += c
 	}
+	if n > 0 {
+		s.reindex()
+	}
 	return n, nil
 }
 
@@ -318,7 +355,11 @@ func (s *Store) DeleteCommand(ctx context.Context, cmd string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if n > 0 {
+		s.reindex()
+	}
+	return n, err
 }
 
 // Stats summarizes the history.

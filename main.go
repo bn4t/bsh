@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/charmbracelet/x/term"
+	"github.com/bn4t/bsh/internal/term"
 
 	"github.com/bn4t/bsh/internal/shell"
 )

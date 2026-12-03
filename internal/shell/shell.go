@@ -15,7 +15,7 @@ import (
 	"syscall"
 	"time"
 
-	"golang.org/x/term"
+	"github.com/bn4t/bsh/internal/term"
 
 	"github.com/bn4t/bsh/internal/editor"
 	"github.com/bn4t/bsh/internal/history"
@@ -115,6 +115,7 @@ func New(opts Options) (*Shell, error) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "bsh: history disabled: %v\n", err)
 		} else {
+			h.EnableIndex()
 			sh.hist = h
 		}
 	}
@@ -346,6 +347,12 @@ func (sh *Shell) Interactive() int {
 	nextPrompt := func() editor.Config {
 		runCtx(func(ctx context.Context) { sh.runPromptCommand(ctx) })
 		sh.runner.ReportJobs(os.Stderr)
+		if sh.hist != nil {
+			// Commands from other sessions become suggestions too.
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			sh.hist.Refresh(ctx)
+			cancel()
+		}
 		return editor.Config{
 			Prompt:     sh.prompt(),
 			ContPrompt: sh.contPrompt(),

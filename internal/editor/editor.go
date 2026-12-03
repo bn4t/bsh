@@ -1,20 +1,14 @@
-// Package editor is bsh's interactive line editor, built on Bubble Tea.
-//
-// Each call to ReadLine runs a short-lived inline Bubble Tea program that
-// owns the terminal only while a line is being edited, so commands run with
-// the terminal in its normal (cooked) state.
+// Package editor is bsh's interactive line editor: syntax highlighting,
+// autosuggestions, completion menus and a history search panel, drawn inline
+// below the output with bsh's own terminal layer (see run.go).
 package editor
 
 import (
-	"io"
-	"os"
 	"strings"
 	"time"
 
-	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
-
 	"github.com/bn4t/bsh/internal/history"
+	"github.com/bn4t/bsh/internal/term"
 )
 
 // History is the editor's view of command history.
@@ -73,39 +67,9 @@ type Response struct {
 // terminal freely.
 type Handler func(Request) Response
 
-// Run runs the interactive editor until the handler asks it to exit.
-//
-// A single Bubble Tea program lives for the whole session. Commands run via
-// tea.Exec, which hands the terminal back while they run; keys typed in the
-// meantime that the program already read are queued and replayed at the
-// next prompt, so typeahead is never lost.
-func Run(cfg Config, h Handler) error {
-	m := newModel(cfg)
-	m.handler = h
-	p := tea.NewProgram(m,
-		tea.WithoutSignalHandler(),
-		tea.WithInput(os.Stdin),
-		tea.WithOutput(os.Stdout),
-	)
-	_, err := p.Run()
-	return err
-}
-
-// execRequest adapts a Handler call to tea.ExecCommand.
-type execRequest struct {
-	h    Handler
-	req  Request
-	resp Response
-}
-
-func (e *execRequest) Run() error          { e.resp = e.h(e.req); return nil }
-func (e *execRequest) SetStdin(io.Reader)  {}
-func (e *execRequest) SetStdout(io.Writer) {}
-func (e *execRequest) SetStderr(io.Writer) {}
-
-type execDoneMsg struct {
-	resp Response
-}
+// cmd is work to run in the background, like a history search; its
+// result is fed back to the model as an event.
+type cmd func() any
 
 type compState struct {
 	start, end int
@@ -122,6 +86,9 @@ type searchState struct {
 	seq     int
 	loaded  bool
 }
+
+// resizeMsg reports a new terminal size.
+type resizeMsg struct{ width, height int }
 
 type searchResultMsg struct {
 	seq     int
@@ -149,10 +116,10 @@ type model struct {
 	comp   *compState
 	search *searchState
 
-	handler Handler
-	running bool      // a request is being handled; the terminal is released
-	pending []tea.Msg // input received while running, replayed afterwards
-	exiting bool
+	done        *Request // set when editing finished
+	doneSuffix  string   // shown after the final line, like ^C
+	clearScreen bool     // Ctrl-L was pressed
+	pending     []any    // input that arrived after done, for the next prompt
 }
 
 func newModel(cfg Config) *model {
@@ -168,10 +135,24 @@ func (m *model) reset(cfg Config) {
 	m.pos = len(m.buf)
 	m.histIdx, m.histLoaded, m.histItems = -1, false, nil
 	m.comp, m.search = nil, nil
+	m.done, m.doneSuffix = nil, ""
 	m.updateSuggestion()
 }
 
-func (m *model) Init() tea.Cmd { return nil }
+// next starts the next prompt, replaying input that arrived after the
+// previous line was accepted. The replay may accept a line again.
+func (m *model) next(cfg Config) []cmd {
+	m.reset(cfg)
+	pending := m.pending
+	m.pending = nil
+	var cmds []cmd
+	for _, ev := range pending {
+		if c := m.update(ev); c != nil {
+			cmds = append(cmds, c)
+		}
+	}
+	return cmds
+}
 
 func (m *model) text() string { return string(m.buf) }
 
@@ -242,78 +223,50 @@ func (m *model) setBuffer(s string) {
 	m.pos = len(m.buf)
 }
 
-// finish ends editing: it leaves the final line on screen, then hands the
-// request to the shell with the terminal released.
-func (m *model) finish(req Request, suffix string) (tea.Model, tea.Cmd) {
+// finish ends editing; the final line stays on screen, followed by suffix.
+func (m *model) finish(req Request, suffix string) cmd {
 	m.comp, m.search, m.suggestion = nil, nil, ""
-	var cmds []tea.Cmd
-	final, _, _ := m.renderEditor(true)
-	cmds = append(cmds, tea.Println(final+suffix))
-	m.running = true
-	e := &execRequest{h: m.handler, req: req}
-	cmds = append(cmds, tea.Exec(e, func(error) tea.Msg { return execDoneMsg{resp: e.resp} }))
-	return m, tea.Sequence(cmds...)
+	m.done, m.doneSuffix = &req, suffix
+	return nil
 }
 
-func (m *model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
-	switch msg := msg.(type) {
-	case execDoneMsg:
-		m.running = false
-		if msg.resp.Exit {
-			m.exiting = true
-			return m, tea.Quit
+// update handles an event and returns background work to start, if any.
+func (m *model) update(ev any) cmd {
+	if m.done != nil {
+		switch ev.(type) {
+		case term.Key, term.Paste:
+			m.pending = append(m.pending, ev)
 		}
-		m.reset(msg.resp.Next)
-		// Replay typeahead. Anything after another Enter is queued again.
-		pending := m.pending
-		m.pending = nil
-		var cmds []tea.Cmd
-		for _, pm := range pending {
-			_, c := m.Update(pm)
-			cmds = append(cmds, c)
-		}
-		return m, tea.Sequence(cmds...)
-	case tea.KeyPressMsg, tea.PasteMsg:
-		if m.running {
-			m.pending = append(m.pending, msg)
-			return m, nil
-		}
+		return nil
 	}
-
-	switch msg := msg.(type) {
-	case tea.WindowSizeMsg:
-		m.width, m.height = msg.Width, msg.Height
-		if m.width <= 0 {
-			m.width = 80
-		}
-		return m, nil
+	switch ev := ev.(type) {
+	case resizeMsg:
+		m.width, m.height = max(ev.width, 1), max(ev.height, 1)
 	case searchResultMsg:
-		if m.search != nil && msg.seq == m.search.seq {
-			m.search.results = msg.results
+		if m.search != nil && ev.seq == m.search.seq {
+			m.search.results = ev.results
 			m.search.loaded = true
-			if m.search.sel >= len(msg.results) {
-				m.search.sel = max(0, len(msg.results)-1)
+			if m.search.sel >= len(ev.results) {
+				m.search.sel = max(0, len(ev.results)-1)
 			}
 		}
-		return m, nil
-	case tea.PasteMsg:
+	case term.Paste:
 		if m.search != nil {
-			m.searchInsert(strings.ReplaceAll(msg.Content, "\n", " "))
-			return m, m.runSearch()
+			m.searchInsert(strings.ReplaceAll(string(ev), "\n", " "))
+			return m.runSearch()
 		}
 		m.comp = nil
-		m.insert(strings.ReplaceAll(msg.Content, "\r\n", "\n"))
-		return m, nil
-	case tea.KeyPressMsg:
+		m.insert(string(ev))
+	case term.Key:
 		if m.search != nil {
-			return m.updateSearch(msg)
+			return m.updateSearch(ev)
 		}
-		return m.updateEdit(msg)
+		return m.updateEdit(ev)
 	}
-	return m, nil
+	return nil
 }
 
-func (m *model) updateEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateEdit(msg term.Key) cmd {
 	key := msg.String()
 
 	// Completion menu navigation.
@@ -321,13 +274,13 @@ func (m *model) updateEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		switch key {
 		case "tab", "ctrl+i":
 			m.cycleCompletion(1)
-			return m, nil
+			return nil
 		case "shift+tab":
 			m.cycleCompletion(-1)
-			return m, nil
+			return nil
 		case "esc", "ctrl+g":
 			m.comp = nil
-			return m, nil
+			return nil
 		case "enter":
 			// Accept the highlighted candidate instead of running the line.
 			if m.comp.sel >= 0 {
@@ -338,7 +291,7 @@ func (m *model) updateEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 				} else {
 					m.edited()
 				}
-				return m, nil
+				return nil
 			}
 			m.comp = nil
 		default:
@@ -353,7 +306,7 @@ func (m *model) updateEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		t := m.text()
 		if m.cfg.NeedsMore != nil && m.cfg.NeedsMore(t) {
 			m.insert("\n")
-			return m, nil
+			return nil
 		}
 		return m.finish(Request{Line: t}, "")
 	case "alt+enter", "shift+enter":
@@ -427,7 +380,7 @@ func (m *model) updateEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			m.edited()
 		}
 	case "ctrl+l":
-		return m, tea.ClearScreen
+		m.clearScreen = true
 	case "up", "ctrl+p":
 		if line, col := lineCol(m.buf, m.pos); line > 0 && m.histIdx < 0 {
 			m.pos = posOf(m.buf, line-1, col)
@@ -443,15 +396,15 @@ func (m *model) updateEdit(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "tab", "ctrl+i":
 		m.complete()
 	case "ctrl+r":
-		return m, m.startSearch()
+		return m.startSearch()
 	case "esc":
 		m.suggestion = ""
 	default:
-		if msg.Text != "" && !msg.Mod.Contains(tea.ModCtrl) && !msg.Mod.Contains(tea.ModAlt) {
+		if msg.Text != "" {
 			m.insert(msg.Text)
 		}
 	}
-	return m, nil
+	return nil
 }
 
 func (m *model) acceptSuggestion(n int) {
@@ -578,7 +531,7 @@ func (m *model) cycleCompletion(dir int) {
 
 // --- Ctrl-R search ---
 
-func (m *model) startSearch() tea.Cmd {
+func (m *model) startSearch() cmd {
 	if m.cfg.History == nil {
 		return nil
 	}
@@ -588,13 +541,13 @@ func (m *model) startSearch() tea.Cmd {
 	return m.runSearch()
 }
 
-func (m *model) runSearch() tea.Cmd {
+func (m *model) runSearch() cmd {
 	s := m.search
 	s.seq++
 	seq, q, scope := s.seq, string(s.query), s.scope
 	h := m.cfg.History
 	limit := max(m.height, 50)
-	return func() tea.Msg {
+	return func() any {
 		return searchResultMsg{seq: seq, results: h.Search(q, scope, limit)}
 	}
 }
@@ -607,7 +560,7 @@ func (m *model) searchInsert(t string) {
 	s.sel = 0
 }
 
-func (m *model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+func (m *model) updateSearch(msg term.Key) cmd {
 	s := m.search
 	selected := func() (string, bool) {
 		if s.sel < len(s.results) {
@@ -618,7 +571,7 @@ func (m *model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "ctrl+g", "ctrl+c":
 		m.search = nil
-		return m, nil
+		return nil
 	case "enter", "ctrl+m", "ctrl+j":
 		if cmd, ok := selected(); ok {
 			m.setBuffer(cmd)
@@ -636,7 +589,7 @@ func (m *model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+r":
 		s.scope = s.scope.Next()
 		s.sel = 0
-		return m, m.runSearch()
+		return m.runSearch()
 	case "up", "ctrl+p":
 		if s.sel < len(s.results)-1 {
 			s.sel++
@@ -655,19 +608,19 @@ func (m *model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			s.query = append(s.query[:s.pos-1], s.query[s.pos:]...)
 			s.pos--
 			s.sel = 0
-			return m, m.runSearch()
+			return m.runSearch()
 		}
 	case "ctrl+w":
 		start := bigWordLeft(s.query, s.pos)
 		s.query = append(s.query[:start], s.query[s.pos:]...)
 		s.pos = start
 		s.sel = 0
-		return m, m.runSearch()
+		return m.runSearch()
 	case "ctrl+u":
 		s.query = s.query[s.pos:]
 		s.pos = 0
 		s.sel = 0
-		return m, m.runSearch()
+		return m.runSearch()
 	case "left", "ctrl+b":
 		if s.pos > 0 {
 			s.pos--
@@ -677,12 +630,12 @@ func (m *model) updateSearch(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+e", "end":
 		s.pos = len(s.query)
 	default:
-		if msg.Text != "" && !msg.Mod.Contains(tea.ModCtrl) && !msg.Mod.Contains(tea.ModAlt) {
+		if msg.Text != "" {
 			m.searchInsert(msg.Text)
-			return m, m.runSearch()
+			return m.runSearch()
 		}
 	}
-	return m, nil
+	return nil
 }
 
 func (m *model) searchRows() int {
@@ -725,9 +678,9 @@ func itoa(n int) string {
 
 // wrapCursor returns the cell position at the end of s once wrapped at width.
 func wrapCursor(s string, width int) (x, y int) {
-	lines := strings.Split(ansi.Hardwrap(s, width, true), "\n")
+	lines := strings.Split(term.Wrap(s, width), "\n")
 	y = len(lines) - 1
-	x = ansi.StringWidth(lines[y])
+	x = term.StringWidth(lines[y])
 	if x >= width {
 		x, y = 0, y+1
 	}

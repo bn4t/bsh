@@ -9,7 +9,7 @@ import (
 	"io"
 	"os"
 
-	"golang.org/x/term"
+	"github.com/bn4t/bsh/internal/term"
 )
 
 // stdinFile is the runner's standard input. Outside of js/wasm it is

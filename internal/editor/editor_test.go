@@ -4,9 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	tea "charm.land/bubbletea/v2"
-
 	"github.com/bn4t/bsh/internal/history"
+	"github.com/bn4t/bsh/internal/term"
 )
 
 type fakeHistory struct{ cmds []string } // newest first
@@ -32,37 +31,25 @@ func (f fakeHistory) PrefixMatches(prefix string, limit int) []string {
 
 func (f fakeHistory) Search(string, history.Scope, int) []history.Entry { return nil }
 
-func key(s string) tea.KeyPressMsg {
-	switch s {
-	case "enter":
-		return tea.KeyPressMsg{Code: tea.KeyEnter}
-	case "up":
-		return tea.KeyPressMsg{Code: tea.KeyUp}
-	case "down":
-		return tea.KeyPressMsg{Code: tea.KeyDown}
-	case "right":
-		return tea.KeyPressMsg{Code: tea.KeyRight}
-	case "backspace":
-		return tea.KeyPressMsg{Code: tea.KeyBackspace}
+func key(s string) term.Key {
+	switch {
+	case s == "space":
+		return term.Key{Name: "space", Text: " "}
+	case len([]rune(s)) == 1:
+		return term.Key{Name: s, Text: s}
 	}
-	if c, ok := strings.CutPrefix(s, "ctrl+"); ok {
-		return tea.KeyPressMsg{Code: rune(c[0]), Mod: tea.ModCtrl}
-	}
-	if c, ok := strings.CutPrefix(s, "alt+"); ok {
-		return tea.KeyPressMsg{Code: rune(c[0]), Mod: tea.ModAlt}
-	}
-	return tea.KeyPressMsg{Code: []rune(s)[0], Text: s}
+	return term.Key{Name: s}
 }
 
 func typeKeys(m *model, keys ...string) {
 	for _, k := range keys {
 		if len([]rune(k)) > 1 && !strings.Contains(k, "+") && k != "enter" && k != "up" && k != "down" && k != "right" && k != "backspace" {
 			for _, r := range k {
-				m.Update(key(string(r)))
+				m.update(key(string(r)))
 			}
 			continue
 		}
-		m.Update(key(k))
+		m.update(key(k))
 	}
 }
 
@@ -119,43 +106,44 @@ func TestSuggestionAndHistory(t *testing.T) {
 
 func TestMultilineContinuation(t *testing.T) {
 	m := newModel(Config{NeedsMore: func(s string) bool { return strings.Count(s, `"`)%2 == 1 }})
-	m.handler = func(Request) Response { return Response{} }
 	typeKeys(m, `echo "a`, "enter")
-	if m.running || m.text() != "echo \"a\n" {
-		t.Fatalf("enter inside quote should insert newline, got %q running=%v", m.text(), m.running)
+	if (m.done != nil) || m.text() != "echo \"a\n" {
+		t.Fatalf("enter inside quote should insert newline, got %q running=%v", m.text(), (m.done != nil))
 	}
 	typeKeys(m, `b"`, "enter")
-	if !m.running {
+	if !(m.done != nil) {
 		t.Fatal("complete command should be accepted")
 	}
 }
 
 func TestTypeaheadReplay(t *testing.T) {
-	var got []string
-	handler := func(r Request) Response {
-		got = append(got, r.Line)
-		return Response{}
-	}
 	m := newModel(Config{})
-	m.handler = handler
 	typeKeys(m, "sleep 1", "enter")
-	if !m.running {
-		t.Fatal("expected running after enter")
+	if m.done == nil || m.done.Line != "sleep 1" {
+		t.Fatal("expected the line to be accepted")
 	}
-	// Keys typed while the command runs are queued...
+	// Input that arrives after a line was accepted is kept...
 	typeKeys(m, "echo hi", "enter", "ls")
 	if len(m.pending) != len("echo hi")+1+len("ls") {
-		t.Fatalf("pending = %d msgs", len(m.pending))
+		t.Fatalf("pending = %d events", len(m.pending))
 	}
-	// ...and replayed when it finishes: "echo hi" is accepted again (and runs),
-	// leaving "ls" queued for the prompt after that.
-	m.Update(execDoneMsg{})
-	if !m.running {
-		t.Fatal("replayed enter should start the next command")
+	// ...and replayed at the next prompt: "echo hi" is accepted again,
+	// leaving "ls" for the prompt after that.
+	m.next(Config{})
+	if m.done == nil || m.done.Line != "echo hi" {
+		t.Fatalf("replayed enter should accept the next line, got %+v", m.done)
 	}
-	m.Update(execDoneMsg{})
-	if m.running || m.text() != "ls" {
-		t.Fatalf("after replay: text %q running %v", m.text(), m.running)
+	m.next(Config{})
+	if m.done != nil || m.text() != "ls" {
+		t.Fatalf("after replay: text %q done %v", m.text(), m.done)
+	}
+}
+
+func TestPaste(t *testing.T) {
+	m := newModel(Config{})
+	m.update(term.Paste("echo a\necho b"))
+	if m.done != nil || m.text() != "echo a\necho b" {
+		t.Fatalf("a multi-line paste must be edited, not run: %q done=%v", m.text(), m.done)
 	}
 }
 
@@ -170,7 +158,7 @@ func TestRenderWrapsAndPlacesCursor(t *testing.T) {
 	if x != 4 || y != 1 {
 		t.Fatalf("cursor at (%d,%d), want (4,1)", x, y)
 	}
-	m.Update(key("ctrl+a"))
+	m.update(key("ctrl+a"))
 	if _, x, y = m.renderEditor(false); x != 2 || y != 0 {
 		t.Fatalf("cursor after ctrl+a at (%d,%d), want (2,0)", x, y)
 	}
@@ -180,9 +168,8 @@ func TestRenderWrapsAndPlacesCursor(t *testing.T) {
 // terminal was in cooked mode; it must still run the line.
 func TestCtrlJAccepts(t *testing.T) {
 	m := newModel(Config{})
-	m.handler = func(Request) Response { return Response{} }
 	typeKeys(m, "echo hi", "ctrl+j")
-	if !m.running {
+	if !(m.done != nil) {
 		t.Fatalf("ctrl+j should accept the line, got %q", m.text())
 	}
 }
