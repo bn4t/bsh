@@ -936,12 +936,53 @@ func (e *expander) wordField(wps []syntax.WordPart, ql quoteLevel, assign bool) 
 			// Like how [expander.wordFields] deals with [syntax.ExtGlob],
 			// except that we allow these through even when [Config.ExtGlob]
 			// is false, as it only applies to pathname expansion.
-			field = append(field, fieldPart{val: wp.Op.String() + wp.Pattern.Value + ")"})
+			val, err := e.extGlob(wp)
+			if err != nil {
+				return nil, err
+			}
+			field = append(field, fieldPart{val: val})
 		default:
 			panic(fmt.Sprintf("unhandled word part: %T", wp))
 		}
 	}
 	return field, nil
+}
+
+// extGlob returns an extended globbing expression like @(a|b) as a pattern,
+// expanding any parameters, command substitutions and arithmetic in it, as
+// in *.@($ext): the parser keeps the pattern as text. Their results are
+// pattern text too, as unquoted expansions are, so ext="a|b" works.
+func (e *expander) extGlob(wp *syntax.ExtGlob) (string, error) {
+	text := wp.Pattern.Value
+	if !strings.ContainsAny(text, "$`") {
+		return wp.Op.String() + text + ")", nil
+	}
+	w, err := syntax.NewParser().Document(strings.NewReader(text))
+	if err != nil {
+		return wp.Op.String() + text + ")", nil
+	}
+	var sb strings.Builder
+	sb.WriteString(wp.Op.String())
+	for _, part := range w.Parts {
+		var val string
+		var err error
+		switch part := part.(type) {
+		case *syntax.Lit:
+			val = part.Value
+		case *syntax.ParamExp:
+			val, err = e.paramExp(part, false)
+		case *syntax.CmdSubst:
+			val, err = e.cmdSubst(part)
+		case *syntax.ArithmExp:
+			val, err = e.arithmExpansion(part)
+		}
+		if err != nil {
+			return "", err
+		}
+		sb.WriteString(val)
+	}
+	sb.WriteString(")")
+	return sb.String(), nil
 }
 
 func (e *expander) procSubst(ps *syntax.ProcSubst) (string, error) {
@@ -1175,7 +1216,11 @@ func (e *expander) wordFields(wps []syntax.WordPart) ([][]fieldPart, error) {
 			// TODO(v4): perhaps the syntax parser should keep extended globbing expressions
 			// as plain literal strings, because a custom node is not particularly helpful.
 			// It's not like other globbing operators like `*` or `**` get their own nodes.
-			curField = append(curField, fieldPart{val: wp.Op.String() + wp.Pattern.Value + ")"})
+			val, err := e.extGlob(wp)
+			if err != nil {
+				return nil, err
+			}
+			curField = append(curField, fieldPart{val: val})
 		default:
 			panic(fmt.Sprintf("unhandled word part: %T", wp))
 		}

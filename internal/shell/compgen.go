@@ -426,6 +426,12 @@ func (sh *Shell) completeWithSpec(w wordAt, line string, cursor int) ([]editor.C
 	if spec == nil {
 		spec = sh.compSpecs[filepath.Base(w.command)]
 	}
+	if spec == nil && sh.loadCompletion(w.command) {
+		spec = sh.compSpecs[w.command]
+		if spec == nil {
+			spec = sh.compSpecs[filepath.Base(w.command)]
+		}
+	}
 	if spec == nil {
 		return nil, false
 	}
@@ -443,6 +449,19 @@ func (sh *Shell) completeWithSpec(w wordAt, line string, cursor int) ([]editor.C
 		matches = append(matches, sh.runCompCommand(spec.command, w)...)
 	}
 	matches = spec.finish(matches, w.text)
+	// Bash breaks words at = and : (COMP_WORDBREAKS) for readline, which
+	// replaces only the text after the last one, so completion functions
+	// reply relative to it: "high" for --level=h, "main" for HEAD:ma. bsh
+	// replaces the whole word, so such replies get that text back.
+	breakPrefix := ""
+	if i := strings.LastIndexAny(w.text, "=:"); i >= 0 {
+		breakPrefix = w.text[:i+1]
+		for j, m := range matches {
+			if !strings.HasPrefix(m, breakPrefix) {
+				matches[j] = breakPrefix + m
+			}
+		}
+	}
 	if len(matches) == 0 && (spec.has("default") || spec.has("bashdefault")) {
 		return nil, false
 	}
@@ -464,7 +483,7 @@ func (sh *Shell) completeWithSpec(w wordAt, line string, cursor int) ([]editor.C
 		// are file names, which are quoted. Completion functions use
 		// that to add their own suffixes, as git's do with "-o nospace"
 		// and replies like "checkout ".
-		c := editor.Candidate{Value: m, Display: strings.TrimRight(m, " "), Suffix: " "}
+		c := editor.Candidate{Value: m, Display: strings.TrimRight(strings.TrimPrefix(m, breakPrefix), " "), Suffix: " "}
 		if filenames {
 			c.Value = quoteWord(m, w.quote)
 			c.Display = m

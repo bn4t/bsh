@@ -45,11 +45,13 @@ type Shell struct {
 	parser *syntax.Parser
 	hist   *history.Store
 
-	jobControl      bool
-	termIntegration bool                 // write OSC 133/7/2 sequences for the terminal
-	paths           pathCache            // which words name files, for highlighting
-	compSpecs       map[string]*compSpec // set with the complete builtin
-	activeSpec      *compSpec            // the spec of the completion running, for compopt
+	jobControl        bool
+	termIntegration   bool                 // write OSC 133/7/2 sequences for the terminal
+	paths             pathCache            // which words name files, for highlighting
+	compSpecs         map[string]*compSpec // set with the complete builtin
+	activeSpec        *compSpec            // the spec of the completion running, for compopt
+	compTried         map[string]bool      // commands whose completion script was looked for
+	compHelpersLoaded bool                 // bash-completion's helpers are defined
 
 	lastStatus   int
 	lastDuration time.Duration

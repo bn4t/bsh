@@ -1116,7 +1116,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 						valType = flag
 					case "-g":
 						scope = declGlobal
-					case "-f", "-p":
+					case "-f", "-p", "-F":
 						declQuery = flag
 					default:
 						r.errf("declare: invalid option %q\n", flag)
@@ -1136,17 +1136,16 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				r.exit.code = r.invalidIdent(cm.Variant.Value, arg)
 				continue
 			}
-			if declQuery == "-f" {
-				// declare -f name: print function definition.
-				// Bash silently returns exit 1 for missing functions.
-				if body := r.Funcs[name]; body != nil {
-					r.outf("%s()\n", name)
-					printer := syntax.NewPrinter()
-					var buf bytes.Buffer
-					printer.Print(&buf, body)
-					r.outf("%s\n", buf.String())
-				} else {
+			if declQuery == "-f" || declQuery == "-F" {
+				// declare -f name prints a function's definition, and
+				// declare -F name its name. Bash silently returns exit
+				// 1 for missing functions.
+				if body := r.Funcs[name]; body == nil {
 					r.exit.code = 1
+				} else if declQuery == "-F" {
+					r.outf("%s\n", name)
+				} else {
+					r.printFunc(name, body)
 				}
 				continue
 			}
@@ -1302,12 +1301,26 @@ func (r *Runner) printDeclare(name string, vr expand.Variable) {
 	}
 }
 
+// printFunc prints a function's definition, for declare -f.
+func (r *Runner) printFunc(name string, body *syntax.Stmt) {
+	r.outf("%s()\n", name)
+	var buf bytes.Buffer
+	syntax.NewPrinter().Print(&buf, body)
+	r.outf("%s\n", buf.String())
+}
+
 // listDecls lists variables like Bash's declaration builtins when given no names.
 // The local builtin lists the local variables of the current function.
 func (r *Runner) listDecls(local bool, modes []string, valType, declQuery string) {
 	switch {
-	case declQuery == "-f":
-		// TODO: list all functions, and support -F.
+	case declQuery == "-f" || declQuery == "-F":
+		for _, name := range slices.Sorted(maps.Keys(r.Funcs)) {
+			if declQuery == "-F" {
+				r.outf("declare -f %s\n", name)
+			} else {
+				r.printFunc(name, r.Funcs[name])
+			}
+		}
 		return
 	case !local && len(modes) == 0 && valType == "" && declQuery == "":
 		// TODO: list variables and functions like Bash's `set` builtin.

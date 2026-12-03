@@ -21,6 +21,8 @@ func newTestShell(t *testing.T) *Shell {
 		t.Fatal(err)
 	}
 	t.Cleanup(sh.Close)
+	// Not the machine's completion scripts.
+	sh.RunString("BSH_COMPLETION_LOADER=0")
 	return sh
 }
 
@@ -322,5 +324,46 @@ false`)
 	}
 	if status := sh.RunString(`[[ $? == 1 ]]`); status != 0 {
 		t.Error("completion changed $?")
+	}
+}
+
+func TestCompletionLoader(t *testing.T) {
+	data := t.TempDir()
+	dir := filepath.Join(data, "bash-completion", "completions")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Written for bash-completion, whose helpers bsh provides.
+	script := `
+_bshtestcmd() {
+	local cur prev words cword split
+	_init_completion -s || return
+	case $prev in
+	--level) COMPREPLY=($(compgen -W "low high" -- "$cur")); return ;;
+	esac
+	COMPREPLY=($(compgen -W "alpha beta --level" -- "$cur"))
+}
+complete -F _bshtestcmd bshtestcmd
+`
+	if err := os.WriteFile(filepath.Join(dir, "bshtestcmd"), []byte(script), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sh := newTestShell(t)
+	sh.RunString("XDG_DATA_HOME=" + data + "; unset BSH_COMPLETION_LOADER")
+	values := func(line string) []string {
+		var out []string
+		for _, c := range sh.complete(line, len([]rune(line))).Candidates {
+			out = append(out, c.Value+c.Suffix)
+		}
+		return out
+	}
+	if got := values("bshtestcmd al"); !slices.Equal(got, []string{"alpha "}) {
+		t.Errorf("loaded completion = %q", got)
+	}
+	if got := values("bshtestcmd --level=h"); !slices.Equal(got, []string{"--level=high "}) {
+		t.Errorf("_init_completion -s = %q", got)
+	}
+	if got := values("bshtestcmd --level "); !slices.Equal(got, []string{"high ", "low "}) {
+		t.Errorf("prev = %q", got)
 	}
 }

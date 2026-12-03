@@ -80,6 +80,16 @@ signals for `kill`/`fg`/`bg`, variable names for `export`/`unset`, and
 commands after `sudo`, `which`, `env` and the like. Completions registered
 with `complete` take precedence.
 
+Other commands' bash completion scripts load on demand, the first time
+you complete their arguments, as with bash-completion: bsh looks in
+`~/.config/bsh/completions`, `~/.local/share/bash-completion/completions`,
+`share/bash-completion/completions` under `XDG_DATA_DIRS` and Homebrew, and
+`etc/bash_completion.d` (Homebrew's, `/usr/local`'s and `/etc`'s). So `git`,
+`gh`, `brew`, `uv`, `docker`, `kubectl` and the like complete their
+subcommands and options without setup. bsh provides the bash-completion
+helpers most scripts use (`_init_completion`, `_get_comp_words_by_ref`,
+`_filedir`, …). Set `BSH_COMPLETION_LOADER=0` to turn this off.
+
 When history has no suggestion, bsh suggests the only file or command name
 that completes the word being typed. Arguments naming existing files are
 underlined. An unknown command gets a "did you mean" hint (define
@@ -123,8 +133,11 @@ Beyond the basics, bsh supports: file descriptors above 2 (`exec 3>&1`,
 `EXIT`, `ERR`, `DEBUG` and `RETURN` (with `BASH_COMMAND`, `set -E`/`-T`, and
 `wait` interrupted by a trapped signal), and programmable completion
 (`complete -F func / -W words / -A action`, `compgen`, `compopt`, with
-`COMP_WORDS`, `COMP_CWORD`, `COMP_LINE` and `COMPREPLY`). `BASH_VERSION` reports 5.2
-so that scripts checking for bash run.
+`COMP_WORDS`, `COMP_CWORD`, `COMP_LINE` and `COMPREPLY`), `BASH_SOURCE`,
+`declare -F`, every `set -o` option (`noclobber` acts; the others are kept for
+scripts that set them), and zsh-only expansions like `${(k)a}`, which, as in
+bash, only fail when they run. `BASH_VERSION` reports 5.2 so that scripts
+checking for bash run.
 
 ## Job control
 
