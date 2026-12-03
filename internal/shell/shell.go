@@ -49,6 +49,7 @@ type Shell struct {
 	termIntegration bool                 // write OSC 133/7/2 sequences for the terminal
 	paths           pathCache            // which words name files, for highlighting
 	compSpecs       map[string]*compSpec // set with the complete builtin
+	activeSpec      *compSpec            // the spec of the completion running, for compopt
 
 	lastStatus   int
 	lastDuration time.Duration

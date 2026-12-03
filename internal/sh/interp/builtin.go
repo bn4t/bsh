@@ -1216,12 +1216,17 @@ dispatch:
 
 	case "alias":
 		show := func(name string, als alias) {
-			r.outf("alias %s='%s'\n", name, als)
+			r.outf("alias %s=%s\n", name, singleQuoted(als.String()))
 		}
-
+		if len(args) > 0 && args[0] == "-p" {
+			args = args[1:]
+			if len(args) == 0 {
+				args = nil // list them all
+			}
+		}
 		if len(args) == 0 {
-			for name, als := range r.alias {
-				show(name, als)
+			for _, name := range slices.Sorted(maps.Keys(r.alias)) {
+				show(name, r.alias[name])
 			}
 		}
 	argsLoop:
@@ -1230,7 +1235,8 @@ dispatch:
 			if !ok {
 				als, ok := r.alias[name]
 				if !ok {
-					r.errf("alias: %q not found\n", name)
+					r.errf("alias: %s: not found\n", name)
+					exit.code = 1
 					continue
 				}
 				show(name, als)
@@ -1259,7 +1265,16 @@ dispatch:
 		}
 	case "unalias":
 		r.unshareAlias()
+		if len(args) > 0 && args[0] == "-a" {
+			clear(r.alias)
+			break
+		}
 		for _, name := range args {
+			if _, ok := r.alias[name]; !ok {
+				r.errf("unalias: %s: not found\n", name)
+				exit.code = 1
+				continue
+			}
 			delete(r.alias, name)
 		}
 

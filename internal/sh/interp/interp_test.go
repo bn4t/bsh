@@ -221,6 +221,12 @@ type runTest struct {
 }
 
 var runTests = []runTest{
+	// && binds tighter than ||, and -a than -o, both from the left
+	{"[[ 1 -eq 2 && 1 -eq 1 || 1 -eq 1 ]] && echo y", "y\n"},
+	{`[[ -n "" && x || y ]] && echo y`, "y\n"},
+	{"[[ x || -n '' && -n '' ]] && echo y", "y\n"},
+	{"[ 1 -eq 2 -a 1 -eq 1 -o 1 -eq 1 ] && echo y", "y\n"},
+	{`[ x -o "" -a "" ] && echo y`, "y\n"},
 	// test and [ decide up to four arguments by their number, like bash
 	{"[ -n = -n ] && echo y", "y\n"},
 	{"[ ! = ! ] && echo y", "y\n"},
@@ -1904,7 +1910,7 @@ read -r l <err; echo "$l"`,
 		"1:58: nesting is deeper than 10000 levels\nexit status 2 #IGNORE bash has no limit",
 	},
 	{
-		`set -- x -a; for i in {1..13}; do set -- "$@" "$@"; done; [ "$@" x ]`,
+		`set -- x -a; for i in {1..14}; do set -- "$@" "$@"; done; [ "$@" x ]`,
 		"1:59: nesting is deeper than 10000 levels\nexit status 2 #IGNORE bash has no nesting limit",
 	},
 	{

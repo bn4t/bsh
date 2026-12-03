@@ -107,13 +107,12 @@ func (p *testParser) classicTest(fval string, pastAndOr bool) syntax.TestExpr {
 		p.err = func(error) {}
 		return nil
 	}
-	var left syntax.TestExpr
-	if pastAndOr {
-		left = p.testExprBase(fval)
-	} else {
-		left = p.classicTest(fval, true)
+	if !pastAndOr {
+		// -o joins lists of -a, which binds tighter, from the left.
+		return p.classicAndOr(fval, "-o")
 	}
-	if left == nil || p.eof || p.val == ")" {
+	left := p.testExprBase(fval)
+	if left == nil || p.eof || p.val == ")" || p.val == "-a" || p.val == "-o" {
 		return left
 	}
 	opStr := p.val
@@ -126,15 +125,37 @@ func (p *testParser) classicTest(fval string, pastAndOr bool) syntax.TestExpr {
 		X:  left,
 	}
 	p.next()
-	switch b.Op {
-	case syntax.AndTest, syntax.OrTest:
-		if b.Y = p.classicTest(opStr, false); b.Y == nil {
+	b.Y = p.followWord(opStr)
+	return b
+}
+
+// classicAndOr parses operands joined by opStr, "-o" or "-a".
+func (p *testParser) classicAndOr(fval, opStr string) syntax.TestExpr {
+	operand := func(fval string) syntax.TestExpr {
+		if opStr == "-o" {
+			return p.classicAndOr(fval, "-a")
+		}
+		return p.classicTest(fval, true)
+	}
+	left := operand(fval)
+	// Each link nests the tree one level deeper on the left.
+	oldDepth := p.depth
+	defer func() { p.depth = oldDepth }()
+	for left != nil && !p.eof && p.val == opStr {
+		if p.depth++; p.depth > maxTestNesting {
+			p.errf("nesting is deeper than %d levels", maxTestNesting)
+			p.eof, p.val, p.rem = true, "", nil
+			p.err = func(error) {}
+			return nil
+		}
+		b := &syntax.BinaryTest{Op: testBinaryOp(opStr), X: left}
+		p.next()
+		if b.Y = operand(opStr); b.Y == nil {
 			p.errf("%s must be followed by an expression", opStr)
 		}
-	default:
-		b.Y = p.followWord(opStr)
+		left = b
 	}
-	return b
+	return left
 }
 
 func (p *testParser) testExprBase(fval string) syntax.TestExpr {

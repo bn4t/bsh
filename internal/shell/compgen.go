@@ -259,10 +259,68 @@ func (sh *Shell) compgenHandler(ctx context.Context, args []string) error {
 	return nil
 }
 
+// compopt implements bash's compopt: -o opt turns an option on and +o
+// opt off, for the named commands' specs, or without names for the
+// completion running, as completion functions do.
+func (sh *Shell) compopt(hc interp.HandlerContext, args []string) error {
+	var on, off []string
+	var names []string
+	for len(args) > 0 {
+		a := args[0]
+		switch {
+		case a == "-o" || a == "+o":
+			if len(args) < 2 {
+				fmt.Fprintf(hc.Stderr, "compopt: %s: option requires an argument\n", a)
+				return interp.ExitStatus(2)
+			}
+			if a == "-o" {
+				on = append(on, args[1])
+			} else {
+				off = append(off, args[1])
+			}
+			args = args[2:]
+			continue
+		case a == "-D" || a == "-E" || a == "-I":
+			// default, empty-line and initial-word specs aren't kept
+		case a == "--":
+			names = append(names, args[1:]...)
+			args = nil
+			continue
+		default:
+			names = append(names, a)
+		}
+		args = args[1:]
+	}
+	var specs []*compSpec
+	if len(names) == 0 {
+		if sh.activeSpec == nil {
+			fmt.Fprintln(hc.Stderr, "compopt: not currently executing completion function")
+			return interp.ExitStatus(1)
+		}
+		specs = append(specs, sh.activeSpec)
+	}
+	for _, n := range names {
+		s := sh.compSpecs[n]
+		if s == nil {
+			fmt.Fprintf(hc.Stderr, "compopt: %s: no completion specification\n", n)
+			return interp.ExitStatus(1)
+		}
+		specs = append(specs, s)
+	}
+	for _, s := range specs {
+		s.opts = slices.DeleteFunc(s.opts, func(o string) bool { return slices.Contains(off, o) })
+		s.opts = append(s.opts, on...)
+	}
+	return nil
+}
+
 // completeHandler implements bash's complete builtin, and compopt.
 func (sh *Shell) completeHandler(ctx context.Context, args []string) error {
 	hc := interp.HandlerCtx(ctx)
 	name := args[0]
+	if name == "compopt" {
+		return sh.compopt(hc, args[1:])
+	}
 	spec, flags, names, err := parseCompSpec(args[1:], "prDEI")
 	if err != nil {
 		fmt.Fprintf(hc.Stderr, "%s: %v\n", name, err)
@@ -270,15 +328,6 @@ func (sh *Shell) completeHandler(ctx context.Context, args []string) error {
 	}
 	if sh.compSpecs == nil {
 		sh.compSpecs = map[string]*compSpec{}
-	}
-	if name == "compopt" {
-		// compopt -o opt [name]: change the options of an existing spec.
-		for _, n := range names {
-			if s := sh.compSpecs[n]; s != nil {
-				s.opts = append(s.opts, spec.opts...)
-			}
-		}
-		return nil
 	}
 	switch {
 	case flags['r']:
@@ -325,7 +374,9 @@ func (sh *Shell) completeHandler(ctx context.Context, args []string) error {
 func printSpec(w io.Writer, name string, s *compSpec) {
 	var b strings.Builder
 	b.WriteString("complete")
-	for _, o := range s.opts {
+	opts := slices.Clone(s.opts)
+	slices.Sort(opts) // bash's order
+	for _, o := range slices.Compact(opts) {
 		b.WriteString(" -o " + o)
 	}
 	for _, a := range s.actions {
@@ -378,6 +429,12 @@ func (sh *Shell) completeWithSpec(w wordAt, line string, cursor int) ([]editor.C
 	if spec == nil {
 		return nil, false
 	}
+	// compopt in a completion function changes this completion only.
+	active := *spec
+	active.opts = slices.Clone(spec.opts)
+	spec = &active
+	sh.activeSpec = spec
+	defer func() { sh.activeSpec = nil }()
 	matches := sh.generate(spec, w.text, sh.runner.Dir, sh.runner.Env)
 	if spec.fn != "" {
 		matches = append(matches, sh.callCompFunc(spec.fn, w, line, cursor)...)

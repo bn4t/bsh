@@ -3237,24 +3237,25 @@ func (p *Parser) testClause(s *Stmt) {
 	s.Cmd = tc
 }
 
+// testExprBinary parses a test expression. With pastAndOr it parses a
+// single operand, which may be a comparison like a = b; otherwise a list
+// of them joined by && and ||, where && binds tighter, like in bash, and
+// both group from the left: a && b || c is (a && b) || c.
 func (p *Parser) testExprBinary(pastAndOr bool) TestExpr {
 	p.got(_Newl)
 	if !pastAndOr {
 		p.enterNode()
 		defer p.leaveNode()
+		return p.testExprAndOr(OrTest)
 	}
-	var left TestExpr
-	if pastAndOr {
-		left = p.testExprUnary()
-	} else {
-		left = p.testExprBinary(true)
-	}
+	left := p.testExprUnary()
 	if left == nil {
 		return left
 	}
 	p.got(_Newl)
 	switch p.tok {
 	case andAnd, orOr:
+		return left
 	case _LitWord:
 		if p.val == "]]" {
 			return left
@@ -3276,11 +3277,6 @@ func (p *Parser) testExprBinary(pastAndOr bool) TestExpr {
 		X:     left,
 	}
 	switch b.Op {
-	case AndTest, OrTest:
-		p.next()
-		if b.Y = p.testExprBinary(false); b.Y == nil {
-			p.followErrExp(b.OpPos, b.Op)
-		}
 	case TsReMatch:
 		p.checkLang(p.pos, langBashLike|LangZsh, "regex tests")
 		p.rxOpenParens = 0
@@ -3296,8 +3292,56 @@ func (p *Parser) testExprBinary(pastAndOr bool) TestExpr {
 		}
 		p.next()
 		b.Y = p.followWordTok(token(b.Op), b.OpPos)
+		if p.tok == _LitWord && p.val != "]]" {
+			if token(testBinaryOp(p.val)) != illegalTok {
+				p.curErr("expected %#q, %#q or %#q after complex expr",
+					AndTest, OrTest, dblRightBrack)
+			} else {
+				p.curErr("not a valid test operator: %#q", p.val)
+			}
+		}
 	}
 	return b
+}
+
+// testExprAndOr parses operands joined by op, which is [OrTest] or
+// [AndTest], each of which is a list joined by the tighter && for ||.
+func (p *Parser) testExprAndOr(op BinTestOperator) TestExpr {
+	operand := func() TestExpr {
+		if op == OrTest {
+			return p.testExprAndOr(AndTest)
+		}
+		return p.testExprBinary(true)
+	}
+	tok := orOr
+	if op == AndTest {
+		tok = andAnd
+	}
+	left := operand()
+	// Each link nests the tree one level deeper on the left.
+	links := 0
+	defer func() {
+		for range links {
+			p.leaveNode()
+		}
+	}()
+	for left != nil {
+		p.got(_Newl)
+		if p.tok != tok {
+			break
+		}
+		links++
+		if p.enterNode(); p.err != nil {
+			return left
+		}
+		b := &BinaryTest{OpPos: p.pos, Op: op, X: left}
+		p.next()
+		if b.Y = operand(); b.Y == nil {
+			p.followErrExp(b.OpPos, b.Op)
+		}
+		left = b
+	}
+	return left
 }
 
 func (p *Parser) testExprUnary() TestExpr {
