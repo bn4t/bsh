@@ -1641,7 +1641,7 @@ var runTests = []runTest{
 	// alias (note the input newlines)
 	{
 		"alias foo; alias foo=echo; alias foo; alias foo=; alias foo",
-		"alias: \"foo\" not found\nalias foo='echo'\nalias foo=''\n #IGNORE",
+		"alias: foo: not found\nalias foo='echo'\nalias foo=''\n #IGNORE bash prefixes the line",
 	},
 	{
 		"shopt -s expand_aliases; alias foo=echo\nfoo foo; foo bar",
