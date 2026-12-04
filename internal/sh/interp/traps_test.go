@@ -7,7 +7,9 @@ package interp_test
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -22,7 +24,7 @@ func TestSignalTraps(t *testing.T) {
 	tests := []struct{ in, want string }{
 		{"trap 'echo got INT' INT; kill -INT $$; echo after; trap - INT", "got INT\nafter\n"},
 		{"trap 'echo got TERM; exit 7' TERM; kill -TERM $$; echo not reached", "got TERM\nexit status 7"},
-		{"trap 'echo usr1' USR1; sleep 5 & p=$!; (sleep 0.1; kill -USR1 $$) & wait $p; echo wait=$?; kill $p; trap - USR1", "usr1\nwait=158\n"},
+		{"trap 'echo usr1' USR1; sleep 5 & p=$!; (sleep 0.1; kill -USR1 $$) & wait $p; echo wait=$?; kill $p; trap - USR1", fmt.Sprintf("usr1\nwait=%d\n", 128+syscall.SIGUSR1)},
 		{"trap '' INT; kill -INT $$; echo survived; trap - INT", "survived\n"},
 		{"trap 'echo hup' HUP; trap -p HUP; kill -HUP $$; trap - HUP; trap -p HUP", "trap -- 'echo hup' SIGHUP\nhup\n"},
 	}

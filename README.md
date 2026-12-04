@@ -144,7 +144,8 @@ checking for bash run.
 Interactive shells on a terminal run each command line as a foreground job in
 its own process group. As in bash:
 
-- `Ctrl‑Z` stops the job and abandons the rest of the line (`$?` is 146);
+- `Ctrl‑Z` stops the job and abandons the rest of the line (`$?` is 128 +
+  SIGTSTP: 148 on Linux, 146 on macOS);
   `Ctrl‑C` interrupts it (`$?` is 130).
 - `cmd &` prints `[n] pid`; finished and stopped jobs are reported before
   the next prompt. A background job reading from the terminal is stopped.

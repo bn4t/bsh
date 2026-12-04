@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -131,7 +132,7 @@ func TestJobControl(t *testing.T) {
 	s.send("\x1a")
 	s.expect("[1]+  Stopped                 sleep 30")
 	s.send("echo status=$?\r")
-	s.expect("status=146")
+	s.expect(fmt.Sprintf("status=%d", 128+syscall.SIGTSTP))
 
 	// bg continues it in the background, jobs shows it running.
 	s.send("bg\r")
