@@ -759,19 +759,21 @@ func (m *model) updateSearch(msg term.Key) cmd {
 		s.scope = s.scope.Next()
 		s.sel = 0
 		return m.runSearch()
+	// The newest match is the top row, so the keys follow the screen:
+	// up moves toward newer matches, down toward older ones.
 	case "up", "ctrl+p":
-		if s.sel < len(s.results)-1 {
-			s.sel++
-		}
-	case "down", "ctrl+n":
 		if s.sel > 0 {
 			s.sel--
 		}
+	case "down", "ctrl+n":
+		if s.sel < len(s.results)-1 {
+			s.sel++
+		}
 	case "pgup":
+		s.sel = max(0, s.sel-m.searchRows())
+	case "pgdown":
 		s.sel = min(len(s.results)-1, s.sel+m.searchRows())
 		s.sel = max(s.sel, 0)
-	case "pgdown":
-		s.sel = max(0, s.sel-m.searchRows())
 	case "backspace", "ctrl+h":
 		if s.pos > 0 {
 			s.query = append(s.query[:s.pos-1], s.query[s.pos:]...)

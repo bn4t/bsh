@@ -104,6 +104,37 @@ func TestSuggestionAndHistory(t *testing.T) {
 	}
 }
 
+// The search panel lists the newest match at the top, so down selects an
+// older match and up a newer one, as on screen.
+func TestSearchPanelArrowsFollowScreen(t *testing.T) {
+	m := newModel(Config{History: fakeHistory{}})
+	m.startSearch()
+	m.update(searchResultMsg{seq: m.search.seq, results: []history.Entry{
+		{Command: "newest"}, {Command: "middle"}, {Command: "oldest"},
+	}})
+	sel := func() string { return m.search.results[m.search.sel].Command }
+	typeKeys(m, "up")
+	if got := sel(); got != "newest" {
+		t.Fatalf("up at the top = %q", got)
+	}
+	typeKeys(m, "down", "down", "down")
+	if got := sel(); got != "oldest" {
+		t.Fatalf("down past the bottom = %q", got)
+	}
+	typeKeys(m, "up")
+	if got := sel(); got != "middle" {
+		t.Fatalf("up = %q", got)
+	}
+	m.update(key("pgup"))
+	if got := sel(); got != "newest" {
+		t.Fatalf("pgup = %q", got)
+	}
+	m.update(key("pgdown"))
+	if got := sel(); got != "oldest" {
+		t.Fatalf("pgdown = %q", got)
+	}
+}
+
 func TestMultilineContinuation(t *testing.T) {
 	m := newModel(Config{NeedsMore: func(s string) bool { return strings.Count(s, `"`)%2 == 1 }})
 	typeKeys(m, `echo "a`, "enter")
