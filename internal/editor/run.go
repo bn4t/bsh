@@ -152,6 +152,11 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 			if t.resized.Swap(false) {
 				w, h := t.size()
 				evs = append(evs, resizeMsg{w, h})
+				// Repaint even if the frame is unchanged: terminals like
+				// Ghostty erase a marked prompt (OSC 133) when they resize,
+				// expecting the shell to draw it again, and a new tab is
+				// resized right after the shell starts.
+				t.lastFrame = ""
 			}
 		more:
 			for {

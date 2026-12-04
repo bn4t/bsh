@@ -180,3 +180,21 @@ func TestJobControl(t *testing.T) {
 		t.Fatal("shell did not exit")
 	}
 }
+
+// Terminals like Ghostty erase a marked prompt when they resize and expect
+// the shell to draw it again; a new tab is resized just after it starts.
+func TestResizeRedrawsPrompt(t *testing.T) {
+	if testing.Short() {
+		t.Skip("starts interactive shells on a pty")
+	}
+	s := startSession(t)
+	s.send("cd /\r") // a short prompt, so the line doesn't wrap
+	s.expect("/ ❯")
+	s.send("echo typed")
+	s.expect("echo typed")
+	// Resizing the pty sends SIGWINCH to the shell; no key is pressed.
+	if err := pty.Setsize(s.pty, &pty.Winsize{Rows: 40, Cols: 120}); err != nil {
+		t.Fatal(err)
+	}
+	s.expect("❯ echo typed")
+}
