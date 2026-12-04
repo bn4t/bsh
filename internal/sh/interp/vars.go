@@ -339,6 +339,8 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 	case "!":
 		if n := len(r.bgProcs); n > 0 {
 			vr.Kind, vr.Str = expand.String, r.bgProcID(&r.bgProcs[n-1])
+		} else if r.parentBgID != "" {
+			vr.Kind, vr.Str = expand.String, r.parentBgID
 		}
 	case "?":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(int(r.lastExit.code))
@@ -540,6 +542,9 @@ func (r *Runner) resolveName(name string) (string, expand.Variable) {
 // setVarString sets a variable's value to a string, keeping its attributes
 // such as whether it is exported. Errors are handled like in [Runner.varErr].
 func (r *Runner) setVarString(name, value string) error {
+	if base, sub, ok := cutElemSubscript(name); ok {
+		return r.setElemString(base, sub, value)
+	}
 	vr := r.lookupVar(name)
 	if vr.Kind == expand.NameRef && vr.Str == "" {
 		// Like an assignment, this sets the target of a nameref without one.
@@ -549,6 +554,67 @@ func (r *Runner) setVarString(name, value string) error {
 		name, vr = n, v
 	}
 	return r.setVar(name, expand.Variable{Set: true, Exported: vr.Exported, Kind: expand.String, Str: value})
+}
+
+// setElemString sets an array element named like a[3] or h[key], as printf
+// -v and read do, as if assigned with name[sub]='value'.
+func (r *Runner) setElemString(name, sub, value string) error {
+	quoted := func(s string) *syntax.Word {
+		return &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Value: s}}}
+	}
+	as := &syntax.Assign{Name: &syntax.Lit{Value: name}, Value: quoted(value)}
+	prev := r.lookupVar(name)
+	if _, vr := r.resolveName(name); vr.Kind == expand.Associative {
+		as.Index = quoted(sub)
+	} else {
+		expr, err := syntax.NewParser().Arithmetic(strings.NewReader(sub))
+		if err != nil || expr == nil {
+			return r.failVar("%s[%s]: bad array subscript", name, sub)
+		}
+		as.Index = expr
+	}
+	name, vr, err := r.assignVal(name, prev, as, "")
+	if err != nil {
+		return err
+	}
+	return r.setVar(name, vr)
+}
+
+// lookupElem returns an array element named like a[3] or h[key], and
+// whether it is set, as test -v and {a[1]}>&- look it up. a[@] and a[*]
+// are set when the array has any elements; their value is the first.
+func (r *Runner) lookupElem(name, sub string) (string, bool) {
+	_, vr := r.resolveName(name)
+	switch vr.Kind {
+	case expand.Associative:
+		if sub == "@" || sub == "*" {
+			return "", len(vr.Map) > 0
+		}
+		v, ok := vr.Map[sub]
+		return v, ok
+	case expand.Indexed, expand.String:
+		list, indexes := indexedElems(vr)
+		if sub == "@" || sub == "*" {
+			if len(list) == 0 {
+				return "", false
+			}
+			return list[0], true
+		}
+		expr, err := syntax.NewParser().Arithmetic(strings.NewReader(sub))
+		if err != nil || expr == nil {
+			return "", false
+		}
+		i, err := r.subscript(expr)
+		if err != nil {
+			return "", false
+		}
+		k, ok := internal.IndexedAbs(list, indexes, i)
+		if !ok {
+			return "", false
+		}
+		return internal.IndexedElem(list, indexes, k)
+	}
+	return "", false
 }
 
 // setNameRef sets the target of the nameref vr, keeping its attributes.

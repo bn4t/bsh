@@ -8,19 +8,46 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/interp"
 
 	"github.com/bn4t/bsh/internal/history"
 	"github.com/bn4t/bsh/internal/term"
 )
 
+// errorsCtx returns the handler context of a builtin, with its Stderr
+// starting each message like the interpreter's errors, such as
+// "script.sh: line 3: ".
+func errorsCtx(ctx context.Context) interp.HandlerContext {
+	hc := interp.HandlerCtx(ctx)
+	if prefix := hc.ErrorPrefix(); prefix != "" {
+		hc.Stderr = prefixWriter{hc.Stderr, prefix}
+	}
+	return hc
+}
+
+// prefixWriter writes a prefix before each message, which fmt.Fprintf
+// and the like write at once.
+type prefixWriter struct {
+	w      io.Writer
+	prefix string
+}
+
+func (p prefixWriter) Write(b []byte) (int, error) {
+	if _, err := io.WriteString(p.w, p.prefix); err != nil {
+		return 0, err
+	}
+	return p.w.Write(b)
+}
+
 // historyHandler implements the history builtin.
 func (sh *Shell) historyHandler(ctx context.Context, args []string) error {
-	hc := interp.HandlerCtx(ctx)
+	hc := errorsCtx(ctx)
 	return sh.historyBuiltin(ctx, hc.Stdout, hc.Stderr, hc.Dir, args[1:])
 }
 
@@ -57,10 +84,11 @@ func newHistStyles(w io.Writer) histStyles {
 	}
 }
 
-func (sh *Shell) historyBuiltin(ctx context.Context, stdout, stderr io.Writer, cwd string, args []string) error {
+// openHistory opens the history database for a builtin to query, even in a
+// non-interactive shell, which doesn't record history, as in
+// bsh -c 'history search docker'. It reports whether there is one.
+func (sh *Shell) openHistory() bool {
 	if sh.hist == nil && sh.opts.HistoryPath != "-" {
-		// Non-interactive shells don't record history, but can query it,
-		// e.g. bsh -c 'history search docker'.
 		path := sh.opts.HistoryPath
 		if path == "" {
 			path = history.DefaultPath()
@@ -69,7 +97,11 @@ func (sh *Shell) historyBuiltin(ctx context.Context, stdout, stderr io.Writer, c
 			sh.hist = h
 		}
 	}
-	if sh.hist == nil {
+	return sh.hist != nil
+}
+
+func (sh *Shell) historyBuiltin(ctx context.Context, stdout, stderr io.Writer, cwd string, args []string) error {
+	if !sh.openHistory() {
 		fmt.Fprintln(stderr, "history: history is not enabled in this shell")
 		return interp.ExitStatus(1)
 	}
@@ -152,6 +184,193 @@ func (sh *Shell) historyBuiltin(ctx context.Context, stdout, stderr io.Writer, c
 		fmt.Fprintf(stderr, "history: unknown command %q\n%s\n", sub, historyUsage)
 		return interp.ExitStatus(2)
 	}
+}
+
+const fcUsage = "fc: usage: fc [-e ename] [-lnr] [first] [last] or fc -s [pat=rep] [command]"
+
+// fcHandler implements bash's fc builtin over bsh's history, whose entries
+// are numbered as in history and !n: fc -l lists commands, fc -s runs one
+// again, and fc alone edits commands in $FCEDIT or $EDITOR, then runs them.
+// Like bash, a command fc runs takes its place in history.
+func (sh *Shell) fcHandler(ctx context.Context, args []string) error {
+	hc := interp.HandlerCtx(ctx)
+	errs := errorsCtx(ctx).Stderr
+	fail := func(code int, format string, a ...any) error {
+		fmt.Fprintf(errs, "fc: "+format+"\n", a...)
+		return interp.ExitStatus(code)
+	}
+	var list, noNums, reverse, rerun bool
+	editor := ""
+	args = args[1:]
+options:
+	for len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && !isNumber(args[0]) {
+		opt := args[0]
+		args = args[1:]
+		if opt == "--" {
+			break
+		}
+		for i := 1; i < len(opt); i++ {
+			switch opt[i] {
+			case 'l':
+				list = true
+			case 'n':
+				noNums = true
+			case 'r':
+				reverse = true
+			case 's':
+				rerun = true
+			case 'e':
+				switch {
+				case i+1 < len(opt):
+					editor = opt[i+1:]
+				case len(args) > 0:
+					editor, args = args[0], args[1:]
+				default:
+					return fail(2, "-e: option requires an argument\n%s", fcUsage)
+				}
+				continue options
+			default:
+				return fail(2, "-%c: invalid option\n%s", opt[i], fcUsage)
+			}
+		}
+	}
+	if editor == "-" {
+		rerun = true
+	}
+	if !sh.openHistory() {
+		return fail(1, "history is not enabled in this shell")
+	}
+	recent, err := sh.hist.Search(ctx, history.Query{Limit: 5000}) // newest first
+	if err != nil {
+		return fail(1, "%v", err)
+	}
+	if len(recent) == 0 && list {
+		return nil
+	}
+	// find returns the index in recent of the command a spec names: a
+	// history number, a negative offset from the last command, or the
+	// start of a command. A negative offset past the oldest command
+	// clamps to it, as fc -l -16 lists fewer when there are fewer.
+	find := func(spec string) (int, bool) {
+		n, err := strconv.ParseInt(spec, 10, 64)
+		switch {
+		case err != nil:
+			for i, e := range recent {
+				if strings.HasPrefix(e.Command, spec) {
+					return i, true
+				}
+			}
+			return 0, false
+		case n <= 0:
+			return min(int(max(-n, 1))-1, len(recent)-1), len(recent) > 0
+		}
+		for i, e := range recent {
+			if e.ID == n {
+				return i, true
+			}
+		}
+		return 0, false
+	}
+
+	if rerun {
+		var pat, rep string
+		if len(args) > 0 && strings.Contains(args[0], "=") {
+			pat, rep, _ = strings.Cut(args[0], "=")
+			args = args[1:]
+		}
+		spec := "-1"
+		if len(args) > 0 {
+			spec = args[0]
+		}
+		i, ok := find(spec)
+		if !ok {
+			return fail(1, "no command found")
+		}
+		cmd := recent[i].Command
+		if pat != "" {
+			cmd = strings.ReplaceAll(cmd, pat, rep)
+		}
+		return sh.fcRun(ctx, hc, cmd)
+	}
+
+	first, last := "", ""
+	if len(args) > 0 {
+		first = args[0]
+	}
+	if len(args) > 1 {
+		last = args[1]
+	}
+	switch {
+	case list && first == "":
+		first, last = "-16", "-1"
+	case list && last == "":
+		last = "-1"
+	case first == "":
+		first, last = "-1", "-1"
+	case last == "":
+		last = first
+	}
+	fi, ok1 := find(first)
+	li, ok2 := find(last)
+	if !ok1 || !ok2 {
+		return fail(1, "history specification out of range")
+	}
+	// Oldest first, unless first is newer than last; -r reverses that.
+	older, newer := max(fi, li), min(fi, li)
+	var cmds []history.Entry
+	for i := older; i >= newer; i-- {
+		cmds = append(cmds, recent[i])
+	}
+	if (fi < li) != reverse {
+		slices.Reverse(cmds)
+	}
+	if list {
+		for _, e := range cmds {
+			if noNums {
+				fmt.Fprintf(hc.Stdout, "\t %s\n", e.Command)
+			} else {
+				fmt.Fprintf(hc.Stdout, "%d\t %s\n", e.ID, e.Command)
+			}
+		}
+		return nil
+	}
+
+	// Edit the commands, then run what the editor saved.
+	f, err := os.CreateTemp("", "bsh-fc-*.sh")
+	if err != nil {
+		return fail(1, "%v", err)
+	}
+	defer os.Remove(f.Name())
+	for _, e := range cmds {
+		fmt.Fprintln(f, e.Command)
+	}
+	if err := f.Close(); err != nil {
+		return fail(1, "%v", err)
+	}
+	// Like bash, -e takes a command line, such as "sed -i s/a/b/".
+	if editor == "" {
+		editor = "${FCEDIT:-${EDITOR:-vi}}"
+	}
+	if err := hc.Builtin(ctx, []string{"eval", editor + " " + expand.ShellQuote(f.Name())}); err != nil {
+		return err // like bash, a failed editor runs nothing
+	}
+	data, err := os.ReadFile(f.Name())
+	if err != nil {
+		return fail(1, "%v", err)
+	}
+	cmd := strings.TrimRight(string(data), "\n")
+	if strings.TrimSpace(cmd) == "" {
+		return nil
+	}
+	return sh.fcRun(ctx, hc, cmd)
+}
+
+// fcRun echoes and runs a command for fc, which records it in place of the
+// fc command.
+func (sh *Shell) fcRun(ctx context.Context, hc interp.HandlerContext, cmd string) error {
+	fmt.Fprintln(hc.Stderr, cmd)
+	sh.fcRan = cmd
+	return hc.Builtin(ctx, []string{"eval", cmd})
 }
 
 func (sh *Shell) historySearch(ctx context.Context, stdout, stderr io.Writer, cwd string, st histStyles, args []string) error {

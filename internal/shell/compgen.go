@@ -235,7 +235,7 @@ func userNames() []string {
 
 // compgenHandler implements bash's compgen builtin.
 func (sh *Shell) compgenHandler(ctx context.Context, args []string) error {
-	hc := interp.HandlerCtx(ctx)
+	hc := errorsCtx(ctx)
 	spec, _, rest, err := parseCompSpec(args[1:], "")
 	if err != nil {
 		fmt.Fprintf(hc.Stderr, "compgen: %v\n", err)
@@ -316,7 +316,7 @@ func (sh *Shell) compopt(hc interp.HandlerContext, args []string) error {
 
 // completeHandler implements bash's complete builtin, and compopt.
 func (sh *Shell) completeHandler(ctx context.Context, args []string) error {
-	hc := interp.HandlerCtx(ctx)
+	hc := errorsCtx(ctx)
 	name := args[0]
 	if name == "compopt" {
 		return sh.compopt(hc, args[1:])

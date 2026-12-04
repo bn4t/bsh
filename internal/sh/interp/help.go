@@ -125,10 +125,16 @@ func helpMatch(pattern string) []string {
 	return out
 }
 
+// unimplemented reports whether help should star a builtin as recognized
+// but not implemented: one the embedding shell doesn't provide either.
+func (r *Runner) unimplemented(name string) bool {
+	return helpUnsupported[name] && r.customBuiltins[name] == nil
+}
+
 // helpLine is the two-column list entry for a builtin.
-func helpLine(name string) string {
+func (r *Runner) helpLine(name string) string {
 	star := " "
-	if helpUnsupported[name] {
+	if r.unimplemented(name) {
 		star = "*"
 	}
 	return star + helpTable[name].synopsis
@@ -169,9 +175,9 @@ patterns:
 		// two columns, like bash: first half down the left, second half right
 		half := (len(names) + 1) / 2
 		for i := range half {
-			left := helpLine(names[i])
+			left := r.helpLine(names[i])
 			if i+half < len(names) {
-				r.outf("%-78s%s\n", left, helpLine(names[i+half]))
+				r.outf("%-78s%s\n", left, r.helpLine(names[i+half]))
 			} else {
 				r.outf("%s\n", left)
 			}
@@ -200,7 +206,7 @@ patterns:
 			default:
 				r.outf("%s: %s\n", name, h.synopsis)
 				r.outf("    %s\n", h.desc)
-				if helpUnsupported[name] {
+				if r.unimplemented(name) {
 					r.out("    (recognized by this shell but not implemented)\n")
 				}
 				r.out("\n")

@@ -188,6 +188,10 @@ type Runner struct {
 	funcLines []uint          // the lines they were called from, for caller
 	funcFiles []string        // the files they were defined in, for BASH_SOURCE
 
+	// coprocFiles are the shell's ends of its coprocesses' pipes, by
+	// descriptor, which exec closes; subshells do not own them.
+	coprocFiles map[int]*os.File
+
 	// mainFile is the script being run, the bottom of BASH_SOURCE; empty
 	// for -c, standard input and interactive shells.
 	mainFile string
@@ -230,6 +234,10 @@ type Runner struct {
 
 	lastExpandExit exitStatus // used to surface exit statuses while expanding fields
 
+	// parentBgID is what $! expanded to in the parent shell when this
+	// subshell started, for $! before the subshell starts its own jobs.
+	parentBgID string
+
 	// bgProcs holds all background shells spawned by this runner.
 	// As they run as goroutines rather than forked processes, they have
 	// fake PIDs; see [bgProc.id].
@@ -256,6 +264,11 @@ type Runner struct {
 	// command line instead of exiting the shell.
 	interactive bool
 	abandoned   bool // the last Run abandoned its statement; see [Runner.Abandoned]
+
+	// errPrefixes is set by [ErrorPrefixes]; see [Runner.errPrefix].
+	errPrefixes bool
+	// line is the line of the statement being run, for error messages.
+	line uint
 
 	// customBuiltins are builtins added via [Builtin].
 	customBuiltins map[string]ExecHandlerFunc
@@ -636,6 +649,17 @@ func Interactive(enabled bool) RunnerOption {
 	return func(r *Runner) error {
 		r.opts[optExpandAliases] = enabled
 		r.interactive = enabled
+		return nil
+	}
+}
+
+// ErrorPrefixes makes the interpreter start its error messages like bash
+// does: an interactive shell with its name, as in "bsh: cd: x: No such file
+// or directory", and otherwise with the file being run (or $0) and the line,
+// as in "script.sh: line 3: x: unbound variable".
+func ErrorPrefixes(enabled bool) RunnerOption {
+	return func(r *Runner) error {
+		r.errPrefixes = enabled
 		return nil
 	}
 }
@@ -1369,6 +1393,7 @@ func (r *Runner) Reset() {
 		jobsCtx:              r.jobsCtx,
 		jc:                   r.jc,
 		interactive:          r.interactive,
+		errPrefixes:          r.errPrefixes,
 		customBuiltins:       r.customBuiltins,
 		holds:                r.holds, // only set mid-statement, for a nested shell
 		hash:                 &hashTable{},
@@ -1709,6 +1734,8 @@ func (r *Runner) subshell(background bool) *Runner {
 		jobsCtx:              r.jobsCtx,
 		jc:                   r.jc,
 		interactive:          r.interactive,
+		errPrefixes:          r.errPrefixes,
+		line:                 r.line,
 		customBuiltins:       r.customBuiltins,
 		stdin:                r.stdin,
 		stdout:               r.stdout,
@@ -1741,6 +1768,7 @@ func (r *Runner) subshell(background bool) *Runner {
 		stmtDepth:            r.stmtDepth,
 		holds:                r.inheritedHolds(),
 		cmdSubst:             r.cmdSubst,
+		parentBgID:           r.lookupVar("!").Str,
 
 		// Used by Reset, by Run after redirections by the exec builtin,
 		// and by process substitutions.

@@ -581,85 +581,18 @@ dispatch:
 		name, args = args[0], args[1:]
 		goto dispatch
 	case "type":
-		anyNotFound := false
-		mode := ""
-		fp := flagParser{remaining: args}
-		for fp.more() {
-			switch flag := fp.flag(); flag {
-			case "-a", "-f", "--help":
-				return failf(3, "type: NOT IMPLEMENTED\n")
-			case "-p", "-P", "-t":
-				mode = flag
-			default:
-				return failf(2, "type: invalid option %q\n", flag)
-			}
-		}
-		args := fp.args()
-		for _, arg := range args {
-			if mode == "-p" || mode == "-P" {
-				if path, err := LookPathDir(r.Dir, r.writeEnv, arg); err == nil {
-					r.outf("%s\n", path)
-				} else {
-					anyNotFound = true
-				}
-				continue
-			}
-			if syntax.IsKeyword(arg) {
-				if mode == "-t" {
-					r.out("keyword\n")
-				} else {
-					r.outf("%s is a shell keyword\n", arg)
-				}
-				continue
-			}
-			if als, ok := r.alias[arg]; ok && r.opts[optExpandAliases] {
-				if mode == "-t" {
-					r.out("alias\n")
-				} else {
-					r.outf("%s is aliased to `%s'\n", arg, als)
-				}
-				continue
-			}
-			if _, ok := r.Funcs[arg]; ok {
-				if mode == "-t" {
-					r.out("function\n")
-				} else {
-					r.outf("%s is a function\n", arg)
-				}
-				continue
-			}
-			if r.isBuiltin(arg) {
-				if mode == "-t" {
-					r.out("builtin\n")
-				} else {
-					r.outf("%s is a shell builtin\n", arg)
-				}
-				continue
-			}
-			if path, err := LookPathDir(r.Dir, r.writeEnv, arg); err == nil {
-				if mode == "-t" {
-					r.out("file\n")
-				} else {
-					r.outf("%s is %s\n", arg, path)
-				}
-				continue
-			}
-			if mode != "-t" {
-				r.errf("type: %s: not found\n", arg)
-			}
-			anyNotFound = true
-		}
-		if anyNotFound {
-			exit.code = 1
-		}
+		return r.typeBuiltin(name, args)
 	case "hash":
 		return r.hashBuiltin(args)
 	case "eval":
 		src := strings.Join(args, " ")
-		p := syntax.NewParser()
+		// Like bash, its lines count from the line of eval.
+		p := syntax.NewParser(syntax.StartLine(r.line))
 		file, err := p.Parse(strings.NewReader(src), "")
 		if err != nil {
-			return failf(1, "eval: %v\n", err)
+			r.syntaxErr("eval", "", err)
+			exit.code = 1
+			return exit
 		}
 		if !r.enterCall(name, &r.evalDepth) {
 			return r.exit
@@ -669,7 +602,7 @@ dispatch:
 		exit = r.exit
 	case "source", ".":
 		if len(args) < 1 {
-			return failf(2, "%v: source: need filename\n", pos)
+			return failf(2, "%ssource: need filename\n", r.posPrefix(pos))
 		}
 		path, err := scriptFromPathDir(r.Dir, r.writeEnv, args[0])
 		if err != nil {
@@ -687,7 +620,9 @@ dispatch:
 		p := syntax.NewParser()
 		file, err := p.Parse(f, path)
 		if err != nil {
-			return failf(1, "source: %v\n", err)
+			r.syntaxErr("source", args[0], err)
+			exit.code = 1
+			return exit
 		}
 
 		if !r.enterCall(name, &r.callDepth) {
@@ -736,7 +671,7 @@ dispatch:
 		exit.returning = false
 	case "[":
 		if len(args) == 0 || args[len(args)-1] != "]" {
-			return failf(2, "%v: [: missing matching ]\n", pos)
+			return failf(2, "%s[: missing matching ]\n", r.posPrefix(pos))
 		}
 		args = args[:len(args)-1]
 		fallthrough
@@ -744,7 +679,7 @@ dispatch:
 		// Like Bash, two arguments must be "!" or a unary operator and a word.
 		if len(args) == 2 {
 			if op := testUnaryOp(args[0]); op == illegalTok || op == syntax.TsParen {
-				return failf(2, "%v: %s: unary operator expected\n", pos, args[0])
+				return failf(2, "%s%s: unary operator expected\n", r.posPrefix(pos), args[0])
 			}
 		}
 		expr, ok := posixTest(args)
@@ -752,7 +687,7 @@ dispatch:
 		p := testParser{
 			rem: args,
 			err: func(err error) {
-				r.errf("%v: %v\n", pos, err)
+				r.errf("%s%v\n", r.posPrefix(pos), err)
 				parseErr = true
 			},
 		}
@@ -768,7 +703,7 @@ dispatch:
 		exit.oneIf(r.bashTest(ctx, expr, true) == "")
 		if bad := r.testNotInt; bad != "" {
 			r.testNotInt = ""
-			return failf(2, "%v: %s: %s: integer expected\n", pos, name, bad)
+			return failf(2, "%s%s: %s: integer expression expected\n", r.posPrefix(pos), name, bad)
 		}
 	case "exec":
 		// TODO: Consider unix.Exec, i.e. actually replacing
@@ -783,12 +718,14 @@ dispatch:
 		r.exec(ctx, pos, args)
 		exit = r.exit
 	case "command":
-		show := false
+		show := ""
 		fp := flagParser{remaining: args}
 		for fp.more() {
 			switch flag := fp.flag(); flag {
-			case "-v":
-				show = true
+			case "-v", "-V":
+				show = flag
+			case "-p":
+				// the default PATH is the one we have
 			default:
 				return failf(2, "command: invalid option %q\n", flag)
 			}
@@ -797,7 +734,7 @@ dispatch:
 		if len(args) == 0 {
 			break
 		}
-		if !show {
+		if show == "" {
 			if r.isBuiltin(args[0]) {
 				name, args = args[0], args[1:]
 				goto dispatch
@@ -806,18 +743,7 @@ dispatch:
 			exit = r.exit
 			return exit
 		}
-		last := uint8(0)
-		for _, arg := range args {
-			last = 0
-			if r.Funcs[arg] != nil || r.isBuiltin(arg) {
-				r.outf("%s\n", arg)
-			} else if path, err := LookPathDir(r.Dir, r.writeEnv, arg); err == nil {
-				r.outf("%s\n", path)
-			} else {
-				last = 1
-			}
-		}
-		exit.code = last
+		return r.typeBuiltin(name, append([]string{show}, args...))
 	case "dirs":
 		r.printDirs()
 	case "pushd":
@@ -895,6 +821,7 @@ dispatch:
 		}
 		switch len(args) {
 		case 0:
+			exit.code = r.lastExit.code
 		case 1:
 			n, err := strconv.Atoi(args[0])
 			if err != nil {
@@ -978,7 +905,7 @@ dispatch:
 
 		args := fp.args()
 		for _, arg := range args {
-			if !syntax.ValidName(arg) {
+			if _, _, elem := cutElemSubscript(arg); !syntax.ValidName(arg) && !elem {
 				exit.code = r.invalidIdent(name, arg)
 				return exit
 			}
@@ -995,7 +922,7 @@ dispatch:
 		}
 		if prompt != "" {
 			if _, terminal := stdinTerminal(r.stdin); terminal {
-				r.errf("%s", prompt) // like bash, only when reading a terminal
+				r.notef("%s", prompt) // like bash, only when reading a terminal
 			}
 		}
 		readCtx := ctx
@@ -1132,8 +1059,7 @@ dispatch:
 
 	case "shopt":
 		mode := ""
-		quiet := false
-		posixOpts := false
+		quiet, reusable, posixOpts := false, false, false
 		fp := flagParser{remaining: args}
 		for fp.more() {
 			switch flag := fp.flag(); flag {
@@ -1144,9 +1070,21 @@ dispatch:
 			case "-q":
 				quiet = true
 			case "-p":
-				return failf(2, "shopt: unsupported option %q\n", flag)
+				reusable = true
 			default:
 				return failf(2, "shopt: invalid option %q\n", flag)
+			}
+		}
+		// show prints an option like bash: "name<tab>on", or with -p the
+		// command which sets it.
+		show := func(name string, on bool) {
+			switch {
+			case reusable && posixOpts:
+				r.outf("set %co %s\n", map[bool]byte{true: '-', false: '+'}[on], name)
+			case reusable:
+				r.outf("shopt -%c %s\n", map[bool]byte{true: 's', false: 'u'}[on], name)
+			default:
+				r.printOptLine(name, on, true)
 			}
 		}
 		args := fp.args()
@@ -1155,12 +1093,18 @@ dispatch:
 				// Querying with no names is a no-op, like in Bash.
 				break
 			}
+			// Without names, list the options, or with -s or -u those
+			// which are on or off.
+			list := func(name string, on bool) {
+				if mode == "" || on == (mode == "-s") {
+					show(name, on)
+				}
+			}
 			if posixOpts {
 				for _, i := range posixOptOrder {
-					r.printOptLine(posixOptsTable[i].name, r.opts[i], true)
+					list(posixOptsTable[i].name, r.opts[i])
 				}
 			} else {
-				// Sorted by name like bash, at its shopt width.
 				order := make([]int, len(bashOptsTable))
 				for i := range order {
 					order[i] = i
@@ -1169,7 +1113,7 @@ dispatch:
 					return strings.Compare(bashOptsTable[a].name, bashOptsTable[b].name)
 				})
 				for _, i := range order {
-					r.outf("%-20s\t%s\n", bashOptsTable[i].name, optStatusText(r.opts[len(posixOptsTable)+i]))
+					list(bashOptsTable[i].name, r.opts[len(posixOptsTable)+i])
 				}
 			}
 			break
@@ -1183,7 +1127,9 @@ dispatch:
 				opt, supported = r.bashOptByName(arg)
 			}
 			if opt == nil {
-				return failf(1, "shopt: invalid option name %q\n", arg)
+				r.errf("shopt: %s: invalid shell option name\n", arg)
+				allSet = false
+				continue
 			}
 
 			switch mode {
@@ -1195,23 +1141,15 @@ dispatch:
 					return failf(1, "shopt: unsupported option %q\n", arg)
 				}
 				*opt = mode == "-s"
-			default: // ""
-				if quiet {
-					// Query the option's current state without printing;
-					// the exit status below is 0 if all are set, 1 otherwise.
-					if !*opt {
-						allSet = false
-					}
-				} else {
-					if posixOpts {
-						r.printOptLine(arg, *opt, supported)
-					} else {
-						r.outf("%-20s\t%s\n", arg, optStatusText(*opt))
-					}
+			default:
+				// A query fails unless every option is on.
+				allSet = allSet && *opt
+				if !quiet {
+					show(arg, *opt)
 				}
 			}
 		}
-		exit.oneIf(quiet && mode == "" && !allSet)
+		exit.oneIf(!allSet)
 		r.updateExpandOpts()
 
 	case "alias":
@@ -1499,11 +1437,14 @@ func (r *Runner) checkDir(ctx context.Context, path string) (string, error) {
 		return "", errors.New("empty directory path")
 	}
 	apath := r.absPath(path)
-	if info, err := r.stat(ctx, apath); err != nil || !info.IsDir() {
-		return "", fmt.Errorf("no such file or directory: %q", path)
+	// Worded like bash's errors, which name the path first.
+	if info, err := r.stat(ctx, apath); err != nil {
+		return "", fmt.Errorf("%s: No such file or directory", path)
+	} else if !info.IsDir() {
+		return "", fmt.Errorf("%s: Not a directory", path)
 	}
 	if r.access(ctx, apath, AccessExec) != nil {
-		return "", fmt.Errorf("permission denied: %q", path)
+		return "", fmt.Errorf("%s: Permission denied", path)
 	}
 	return apath, nil
 }

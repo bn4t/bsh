@@ -232,6 +232,12 @@ func RecoverErrors(maximum int) ParserOption {
 	return func(p *Parser) { p.recoverErrorsMax = maximum }
 }
 
+// StartLine makes the parser number lines from line rather than 1, as bash
+// does for the commands it evaluates, which count from the line of eval.
+func StartLine(line uint) ParserOption {
+	return func(p *Parser) { p.startLine = int64(line) }
+}
+
 // NewParser allocates a new [Parser] and applies any number of options.
 func NewParser(options ...ParserOption) *Parser {
 	p := &Parser{
@@ -531,6 +537,8 @@ type Parser struct {
 	// position of [Parser.r], to be converted to [Parser.pos] later
 	offs, line, col int64
 
+	startLine int64 // the first line's number; see [StartLine]
+
 	// escNewlPos is the position of the backslash starting the last run of
 	// escaped newlines, and escNewlEnd is the offset right after the run;
 	// see [Parser.litEnd].
@@ -661,7 +669,7 @@ func (p *Parser) reset() {
 	p.tok, p.val = illegalTok, ""
 	p.eqlOffs = 0
 	p.bs, p.bsp = nil, 0
-	p.offs, p.line, p.col = 0, 1, 1
+	p.offs, p.line, p.col = 0, max(p.startLine, 1), 1
 	p.escNewlPos, p.escNewlEnd = Pos{}, -1
 	p.r, p.w = 0, 0
 	p.err, p.readErr, p.readEOF = nil, nil, false
@@ -2089,6 +2097,21 @@ func (p *Parser) eitherIndex() ArithmExpr {
 	if p.lang.in(LangZsh) {
 		return p.zshSubscript(lpos)
 	}
+	if p.lang.in(langBashLike) && p.subscriptNotArithm() {
+		// Like an associative array key such as h[foo.bar] or h[a b],
+		// which Bash only evaluates as arithmetic for an indexed array.
+		old, oldDepth := p.quote, p.zshSubDepth
+		p.quote, p.zshSubDepth = zshSubscript, 0
+		p.next()
+		w := p.getWord()
+		p.quote, p.zshSubDepth = old, oldDepth
+		p.matchedArithm(lpos, leftBrack, rightBrack)
+		if w == nil {
+			p.followErrExp(lpos, leftBrack)
+			return nil
+		}
+		return w
+	}
 	old := p.quote
 	p.quote = paramExpArithm
 	p.next()
@@ -2099,6 +2122,61 @@ func (p *Parser) eitherIndex() ArithmExpr {
 	p.quote = old
 	p.matchedArithm(lpos, leftBrack, rightBrack)
 	return expr
+}
+
+// subscriptNotArithm reports whether the subscript starting at [Parser.r]
+// does not parse as an arithmetic expression, so that it is parsed as a word
+// like Bash does for associative arrays. It looks ahead in the bytes read so
+// far, and a subscript which goes past them is parsed as arithmetic.
+func (p *Parser) subscriptNotArithm() bool {
+	start := int(p.bsp) - p.w
+	if p.r == runeEOF || start < 0 {
+		return false
+	}
+	bs := p.bs[start:]
+	depth := 0
+	var quote byte
+	for i := 0; i < len(bs); i++ {
+		switch b := bs[i]; {
+		case quote == '\'':
+			if b == '\'' {
+				quote = 0
+			}
+		case b == '\\':
+			i++
+		case quote == '"':
+			if b == '"' {
+				quote = 0
+			}
+		case b == '\'' || b == '"':
+			quote = b
+		case b == '\n':
+			return false
+		case b == '[':
+			depth++
+		case b == ']' && depth > 0:
+			depth--
+		case b == ']':
+			raw := string(bs[:i])
+			if strings.TrimSpace(raw) == "" {
+				return false
+			}
+			// Parse it as eitherIndex would.
+			q := NewParser(Variant(p.lang))
+			q.reset()
+			q.f = &File{}
+			q.src = strings.NewReader(raw + "]")
+			q.rune()
+			q.quote = paramExpArithm
+			q.next()
+			if q.tok == star || q.tok == at {
+				q.tok, q.val = _LitWord, q.tok.String()
+			}
+			q.followArithm(leftBrack, Pos{})
+			return q.err != nil || q.tok != rightBrack
+		}
+	}
+	return false
 }
 
 // zshSubscript parses a subscript as a word, as zsh treats the text between
@@ -3415,8 +3493,6 @@ func (p *Parser) declClause(s *Stmt, assigns []*Assign) {
 	for !p.stopToken() && !p.peekRedir() {
 		if p.hasValidIdent() {
 			ds.Args = append(ds.Args, p.getAssign(false))
-		} else if p.tok.isLit() && p.eqlOffs > 0 && !strings.Contains(p.val[:p.eqlOffs], "{") {
-			p.curErr("invalid var name")
 		} else if p.tok == _LitWord && ValidName(p.val) {
 			ds.Args = append(ds.Args, &Assign{
 				Naked: true,

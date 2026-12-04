@@ -116,6 +116,25 @@ type HandlerContext struct {
 	LastExitStatus int
 }
 
+// ErrorPrefix returns what an error message of a builtin or program run by
+// the interpreter starts with, as enabled by [ErrorPrefixes], such as
+// "script.sh: line 3: ". It is empty when they are not enabled.
+func (hc HandlerContext) ErrorPrefix() string {
+	if hc.runner == nil {
+		return ""
+	}
+	return hc.runner.errPrefix()
+}
+
+// shellErrPrefix is what the interpreter's own messages about running
+// programs start with, such as "bsh: x: command not found".
+func (hc HandlerContext) shellErrPrefix() string {
+	if prefix := hc.ErrorPrefix(); prefix != "" {
+		return prefix
+	}
+	return "bsh: "
+}
+
 // CallHandlerFunc is a handler which runs on every [syntax.CallExpr].
 // It is called once variable assignments and field expansion have occurred.
 // The context includes a [HandlerContext] value.
@@ -177,7 +196,7 @@ func DefaultExecHandler(killTimeout time.Duration) ExecHandlerFunc {
 		path, err := LookPathDir(hc.Dir, hc.Env, args[0])
 		if err != nil {
 			if strings.ContainsRune(args[0], '/') {
-				fmt.Fprintf(hc.Stderr, "bsh: %s: No such file or directory\n", args[0])
+				fmt.Fprintf(hc.Stderr, "%s%s: No such file or directory\n", hc.shellErrPrefix(), args[0])
 				return ExitStatus(127)
 			}
 			if r := hc.runner; r != nil && r.Funcs["command_not_found_handle"] != nil {
@@ -195,7 +214,7 @@ func DefaultExecHandler(killTimeout time.Duration) ExecHandlerFunc {
 			if r := hc.runner; r != nil && r.notFoundHint != nil {
 				hint = r.notFoundHint(args[0])
 			}
-			fmt.Fprintf(hc.Stderr, "bsh: %s: command not found%s\n", args[0], hint)
+			fmt.Fprintf(hc.Stderr, "%s%s: command not found%s\n", hc.shellErrPrefix(), args[0], hint)
 			return ExitStatus(127)
 		}
 		if g := jobGroupFrom(ctx); g != nil && hc.runner.jc != nil {
@@ -264,7 +283,7 @@ func DefaultExecHandler(killTimeout time.Duration) ExecHandlerFunc {
 			return ExitStatus(err.ExitCode())
 		case *exec.Error:
 			// did not start
-			fmt.Fprintf(hc.Stderr, "%v\n", err)
+			fmt.Fprintf(hc.Stderr, "%s%v\n", hc.ErrorPrefix(), err)
 			return ExitStatus(127)
 		default:
 			// The command exited with success, but WaitDelay elapsed with its
@@ -290,7 +309,7 @@ func runScriptENOEXEC(ctx context.Context, hc HandlerContext, killTimeout time.D
 	// if a null byte appears before the first newline.
 	line, _, _ := bytes.Cut(b, []byte("\n"))
 	if bytes.IndexByte(line, 0) >= 0 {
-		fmt.Fprintf(hc.Stderr, "%s: cannot execute binary file\n", args[0])
+		fmt.Fprintf(hc.Stderr, "%s%s: cannot execute binary file\n", hc.ErrorPrefix(), args[0])
 		return ExitStatus(126)
 	}
 	file, err := syntax.NewParser().Parse(bytes.NewReader(b), args[0])
@@ -719,4 +738,26 @@ func (reg *procSubstRegistry) lookup(path string) func(ctx context.Context, flag
 		return psf.OpenConsumer
 	}
 	return nil
+}
+
+// lookPathAll returns every executable named file in $PATH, in order, for
+// type -a.
+func lookPathAll(cwd string, env expand.Environ, file string) []string {
+	if strings.ContainsRune(file, '/') {
+		if f, err := findExecutable(cwd, file, pathExts(env)); err == nil {
+			return []string{f}
+		}
+		return nil
+	}
+	var paths []string
+	for _, elem := range filepath.SplitList(env.Get("PATH").String()) {
+		path := filepath.Join(elem, file)
+		if elem == "" || elem == "." {
+			path = "." + string(filepath.Separator) + file
+		}
+		if f, err := findExecutable(cwd, path, pathExts(env)); err == nil {
+			paths = append(paths, f)
+		}
+	}
+	return paths
 }

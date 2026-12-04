@@ -277,6 +277,10 @@ func (r *Runner) unTest(ctx context.Context, op syntax.UnTestOperator, x string)
 		}
 		return false
 	case syntax.TsVarSet:
+		if name, sub, ok := cutElemSubscript(x); ok {
+			_, set := r.lookupElem(name, sub)
+			return set
+		}
 		return r.lookupVar(x).IsSet()
 	case syntax.TsRefVar:
 		return r.lookupVar(x).Kind == expand.NameRef

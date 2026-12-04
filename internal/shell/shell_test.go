@@ -238,6 +238,44 @@ func TestExpandHistoryLeavesShellSyntax(t *testing.T) {
 	}
 }
 
+func TestFc(t *testing.T) {
+	dir := t.TempDir()
+	sh := newTestShell(t)
+	h, err := history.Open(filepath.Join(dir, "h.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { h.Close() })
+	sh.hist = h
+	for _, cmd := range []string{"echo one", "echo two", "ls"} {
+		if _, err := h.Add(context.Background(), history.Entry{Command: cmd, Cwd: dir}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sh.runner.Dir = dir
+	tests := []struct{ src, out, stderr string }{
+		{"fc -l", "1\t echo one\n2\t echo two\n3\t ls\n", ""},
+		{"fc -ln 1 -2", "\t echo one\n\t echo two\n", ""},
+		{"fc -lr ec", "3\t ls\n2\t echo two\n", ""},
+		{"fc -l 3 2", "3\t ls\n2\t echo two\n", ""},
+		{"fc -s two=2 echo", "2\n", "echo 2\n"},
+		{"fc -e 'sed -i s/one/1/' 1", "1\n", "echo 1\n"},
+		{"fc -s nosuch", "", "bsh: line 1: fc: no command found\n"},
+	}
+	for _, tc := range tests {
+		sh.fcRan = ""
+		sh.RunString(tc.src + " >out 2>err")
+		out, _ := os.ReadFile(filepath.Join(dir, "out"))
+		stderr, _ := os.ReadFile(filepath.Join(dir, "err"))
+		if string(out) != tc.out || string(stderr) != tc.stderr {
+			t.Errorf("%s: got %q, %q; want %q, %q", tc.src, out, stderr, tc.out, tc.stderr)
+		}
+	}
+	if sh.fcRan != "" {
+		t.Errorf("failed fc -s recorded %q", sh.fcRan)
+	}
+}
+
 func TestCompleteArgs(t *testing.T) {
 	sh := newTestShell(t)
 	dir := t.TempDir()

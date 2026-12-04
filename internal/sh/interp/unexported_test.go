@@ -54,6 +54,23 @@ func TestElapsedString(t *testing.T) {
 	}
 }
 
+func TestTimeReport(t *testing.T) {
+	t.Parallel()
+	real, user, sys := 61059*time.Millisecond, 1500*time.Millisecond, 999*time.Millisecond
+	tests := []struct{ format, want, bad string }{
+		{"%R %U %S", "61.059 1.500 0.999", ""},
+		{"%lR|%2lR|%0R|%1S", "1m1.059s|1m1.05s|61|0.9", ""},
+		{"%P%%", "4.09%", ""},
+		{"a %q", "", "q"},
+	}
+	for _, tc := range tests {
+		got, bad := timeReport(tc.format, real, user, sys)
+		if got != tc.want || bad != tc.bad {
+			t.Errorf("timeReport(%q) = %q, %q; want %q, %q", tc.format, got, bad, tc.want, tc.bad)
+		}
+	}
+}
+
 // TestBuiltinNames checks that the builtin name lists kept by hand agree.
 func TestBuiltinNames(t *testing.T) {
 	t.Parallel()

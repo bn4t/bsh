@@ -228,7 +228,7 @@ func (r *Runner) expandErr(err error) {
 	if err == nil {
 		return
 	}
-	fmt.Fprintln(r.stderr, err)
+	r.errf("%v\n", err)
 	_, unsetParam := errors.AsType[expand.UnsetParameterError](err)
 	_, fatal := errors.AsType[internal.FatalError](err)
 	switch {
@@ -319,8 +319,26 @@ func (e expandEnv) Set(name string, vr expand.Variable) error {
 	return e.r.setVarIn(name, vr, declPlain)
 }
 
+// Each lists the variables the shell computes, such as RANDOM, before the
+// assigned ones, so that ${!BASH*} and the like list them as in bash.
 func (e expandEnv) Each(fn func(name string, vr expand.Variable) bool) {
+	for _, name := range dynamicVars {
+		if e.r.writeEnv.Get(name).Declared() {
+			continue // listed with the assigned variables
+		}
+		if vr := e.r.lookupVar(name); vr.IsSet() && !fn(name, vr) {
+			return
+		}
+	}
 	e.r.writeEnv.Each(fn)
+}
+
+// dynamicVars are the variables [Runner.lookupVar] computes.
+var dynamicVars = []string{
+	"BASH", "BASHPID", "BASH_COMMAND", "BASH_LINENO", "BASH_SOURCE", "BASH_SUBSHELL",
+	"BASH_VERSINFO", "BASH_VERSION", "DIRSTACK", "EPOCHREALTIME", "EPOCHSECONDS",
+	"FUNCNAME", "HOSTNAME", "HOSTTYPE", "MACHTYPE", "OSTYPE", "PIPESTATUS", "PPID",
+	"RANDOM", "SECONDS", "SRANDOM",
 }
 
 var _ expand.WriteEnviron = (*overlayEnviron)(nil)
@@ -352,8 +370,66 @@ func (r *Runner) outf(format string, a ...any) {
 	fmt.Fprintf(r.stdout, format, a...)
 }
 
+// errf prints an error message, starting like bash's; see [Runner.errPrefix].
 func (r *Runner) errf(format string, a ...any) {
+	if prefix := r.errPrefix(); prefix != "" {
+		format = strings.ReplaceAll(prefix, "%", "%%") + format
+	}
 	fmt.Fprintf(r.stderr, format, a...)
+}
+
+// notef prints to stderr what isn't an error, such as a job notice, as is.
+func (r *Runner) notef(format string, a ...any) {
+	fmt.Fprintf(r.stderr, format, a...)
+}
+
+// errPrefix returns what an error message starts with when [ErrorPrefixes]
+// is enabled: the shell's name ($0) in an interactive shell, and otherwise
+// the file being run, or $0, and the line, like "script.sh: line 3: ".
+func (r *Runner) errPrefix() string {
+	if !r.errPrefixes {
+		return ""
+	}
+	if r.interactive || r.line == 0 {
+		return r.errName() + ": "
+	}
+	return fmt.Sprintf("%s: line %d: ", r.errName(), r.line)
+}
+
+// errName is the name error messages start with: $0 in an interactive
+// shell, else the file being run, or $0 for code without one, like -c.
+func (r *Runner) errName() string {
+	if !r.interactive {
+		if src := r.lookupVar("BASH_SOURCE"); len(src.List) > 0 && src.List[0] != "" {
+			return src.List[0]
+		}
+	}
+	return r.lookupVar("0").Str
+}
+
+// syntaxErr reports a syntax error in the code which eval or source, as
+// builtin, is about to run from file. With [ErrorPrefixes], it reads like
+// bash's: "lib.sh: line 2: msg" for a file, "script.sh: eval: line 3: msg"
+// for eval.
+func (r *Runner) syntaxErr(builtin, file string, err error) {
+	pe, ok := errors.AsType[syntax.ParseError](err)
+	switch {
+	case !r.errPrefixes || !ok:
+		r.errf("%s: %v\n", builtin, err)
+	case file != "":
+		r.notef("%s: line %d: %s\n", file, pe.Pos.Line(), pe.Text)
+	default:
+		r.notef("%s: %s: line %d: %s\n", r.errName(), builtin, pe.Pos.Line(), pe.Text)
+	}
+}
+
+// posPrefix returns pos to start an error message with, unless
+// [Runner.errPrefix] already gives its line.
+func (r *Runner) posPrefix(pos syntax.Pos) string {
+	if r.errPrefixes {
+		return ""
+	}
+	return pos.String() + ": "
 }
 
 // unsupported reports syntax which only other language variants support.
@@ -402,7 +478,9 @@ func (r *Runner) stmt(ctx context.Context, st *syntax.Stmt) {
 		return
 	}
 	r.stmtDepth++
-	defer func() { r.stmtDepth-- }()
+	oldLine := r.line
+	r.line = st.Pos().Line()
+	defer func() { r.stmtDepth--; r.line = oldLine }()
 	r.exit = exitStatus{}
 	if st.Disown || st.Coprocess { // zsh's &| or &!, or mksh's |&
 		r.unsupported()
@@ -464,9 +542,9 @@ func (r *Runner) stmt(ctx context.Context, st *syntax.Stmt) {
 		if r.jc != nil {
 			bgp := &r.bgProcs[len(r.bgProcs)-1]
 			if id := r.bgProcID(bgp); !strings.HasPrefix(id, "g") {
-				r.errf("[%d] %s\n", bgp.num, id)
+				r.notef("[%d] %s\n", bgp.num, id)
 			} else {
-				r.errf("[%d]\n", bgp.num)
+				r.notef("[%d]\n", bgp.num)
 			}
 		}
 	} else {
@@ -662,6 +740,7 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 			h.acquire()
 		}
 		r.keptFiles = append(r.keptFiles, files...)
+		r.closeCoprocFDs()
 	} else if len(st.Redirs) > 0 {
 		r.stdin, r.stdout, r.stderr, r.fds = oldIn, oldOut, oldErr, oldFDs
 	}
@@ -915,15 +994,15 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 					if menu {
 						// display menu
 						for i, word := range items {
-							r.errf("%d) %v\n", i+1, word)
+							r.notef("%d) %v\n", i+1, word)
 						}
 						menu = false
 					}
-					r.errf("%s", ps3)
+					r.notef("%s", ps3)
 
 					line, err := r.readLine(ctx, true, '\n', -1)
 					if err != nil {
-						r.errf("\n")
+						r.notef("\n")
 						r.exit.code = 1
 						break
 					}
@@ -1239,22 +1318,32 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 		if !named {
 			r.listDecls(cm.Variant.Value == "local", modes, valType, declQuery)
 		}
+	case *syntax.CoprocClause:
+		r.coproc(ctx, cm)
 	case *syntax.TimeClause:
 		start := time.Now()
+		su, ss, cu, cs := cpuTimes()
 		if cm.Stmt != nil {
 			r.stmt(ctx, cm.Stmt)
 		}
-		format := "%s\t%s\n"
-		if cm.PosixFormat {
-			format = "%s %s\n"
-		} else {
-			r.outf("\n")
-		}
 		real := time.Since(start)
-		r.outf(format, "real", elapsedString(real, cm.PosixFormat))
-		// TODO: can we do these?
-		r.outf(format, "user", elapsedString(0, cm.PosixFormat))
-		r.outf(format, "sys", elapsedString(0, cm.PosixFormat))
+		su2, ss2, cu2, cs2 := cpuTimes()
+		user, sys := su2-su+cu2-cu, ss2-ss+cs2-cs
+		format := "\nreal\t%3lR\nuser\t%3lU\nsys\t%3lS"
+		if cm.PosixFormat {
+			format = "real %2R\nuser %2U\nsys %2S"
+		} else if vr := r.lookupVar("TIMEFORMAT"); vr.IsSet() {
+			format = vr.String()
+		}
+		if format == "" {
+			break
+		}
+		// Like bash, the times go to the shell's stderr, not the command's.
+		if report, bad := timeReport(format, real, user, sys); bad != "" {
+			r.errf("TIMEFORMAT: `%s': invalid format character\n", bad)
+		} else {
+			r.notef("%s\n", report)
+		}
 	default:
 		// Should only happen if we forgot a case above.
 		r.errf("unhandled command node: %T\n", cm)
@@ -1507,6 +1596,73 @@ func elapsedString(d time.Duration, posix bool) string {
 	mins := int(d.Minutes())
 	sec := math.Mod(d.Seconds(), 60.0)
 	return fmt.Sprintf("%dm%.3fs", mins, sec)
+}
+
+// timeReport formats the times of a timed command like bash's TIMEFORMAT:
+// %R, %U and %S are the real, user and system time in seconds, %P the
+// percentage of CPU, and %% a percent sign. A digit after the % sets how
+// many decimals to show, up to 3, and l the long form like 1m2.345s.
+// Like bash, values are truncated rather than rounded. It returns the
+// character after a % which is none of these, if any.
+func timeReport(format string, real, user, sys time.Duration) (_, bad string) {
+	var sb strings.Builder
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' || i+1 == len(format) {
+			sb.WriteByte(format[i])
+			continue
+		}
+		i++
+		switch format[i] {
+		case '%':
+			sb.WriteByte('%')
+			continue
+		case 'P':
+			pct := 0.0
+			if real > 0 {
+				pct = float64(user+sys) / float64(real) * 100
+			}
+			fmt.Fprintf(&sb, "%.2f", pct)
+			continue
+		}
+		prec, long := 3, false
+		if c := format[i]; c >= '0' && c <= '9' {
+			prec = min(int(c-'0'), 3)
+			i++
+		}
+		if i < len(format) && format[i] == 'l' {
+			long = true
+			i++
+		}
+		if i == len(format) {
+			return "", ""
+		}
+		var d time.Duration
+		switch format[i] {
+		case 'R':
+			d = real
+		case 'U':
+			d = user
+		case 'S':
+			d = sys
+		default:
+			return "", format[i : i+1]
+		}
+		ms := d.Milliseconds()
+		secs := ms / 1000
+		if long {
+			fmt.Fprintf(&sb, "%dm", secs/60)
+			secs %= 60
+		}
+		fmt.Fprintf(&sb, "%d", secs)
+		if prec > 0 {
+			frac := fmt.Sprintf("%03d", ms%1000)
+			fmt.Fprintf(&sb, ".%s", frac[:prec])
+		}
+		if long {
+			sb.WriteByte('s')
+		}
+	}
+	return sb.String(), ""
 }
 
 func (r *Runner) stmts(ctx context.Context, stmts []*syntax.Stmt) {

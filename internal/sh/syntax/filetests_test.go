@@ -4039,7 +4039,27 @@ var fileTests = []fileTestCase{
 				X:     litWord("QUIT"),
 			},
 		}, LangZsh),
-		langErr2("1:11: subscript flags are a zsh feature; tried parsing as LANG", LangBash|LangMirBSDKorn),
+		// Bash only evaluates it when indexing an indexed array.
+		langFile(&ParamExp{
+			Param: lit("signals"),
+			Index: litWord("(i)QUIT"),
+		}, LangBash),
+		langErr2("1:11: subscript flags are a zsh feature; tried parsing as LANG", LangMirBSDKorn),
+	),
+	fileTest(
+		[]string{`${h[a b]}`},
+		langFile(&ParamExp{
+			Param: lit("h"),
+			Index: litWord("a b"),
+		}, LangBash),
+	),
+	fileTest(
+		[]string{`h[foo.bar]=x`},
+		langFile(&CallExpr{Assigns: []*Assign{{
+			Name:  lit("h"),
+			Index: litWord("foo.bar"),
+			Value: litWord("x"),
+		}}}, LangBash),
 	),
 	fileTest(
 		[]string{`${ZSH_VERSION[(s:.:w)2]}`},

@@ -119,6 +119,10 @@ history stats                   totals and most-used programs
 history path                    where the database is
 ```
 
+bash's `fc` works on the same numbers: `fc -l [first [last]]` lists,
+`fc -s [old=new] [cmd]` runs a command again, and `fc [first [last]]`
+edits commands in `$FCEDIT` or `$EDITOR` before running them.
+
 The builtin also works from other shells, e.g. `bsh -c 'history search docker'`
 (non-interactive shells query history but never record it). It's plain SQLite,
 so `sqlite3 "$(bsh -c 'history path')"` works too.
@@ -129,12 +133,13 @@ Beyond the basics, bsh supports: file descriptors above 2 (`exec 3>&1`,
 `{fd}>file`, `N<>file`, `>|`, `read -u`), `printf -v`/`%q`/`%(fmt)T`,
 `PIPESTATUS`, `FUNCNAME`, `BASHPID`, `SECONDS`, `EPOCHREALTIME`,
 `declare -i/-l/-u`, extglob in parameter expansions, `wait -n`, `read -t`,
-`caller`, `ulimit`, `command_not_found_handle`, traps on signals and on
+`caller`, `ulimit`, `coproc`, `TIMEFORMAT`, `command_not_found_handle`, traps on signals and on
 `EXIT`, `ERR`, `DEBUG` and `RETURN` (with `BASH_COMMAND`, `set -E`/`-T`, and
 `wait` interrupted by a trapped signal), and programmable completion
 (`complete -F func / -W words / -A action`, `compgen`, `compopt`, with
 `COMP_WORDS`, `COMP_CWORD`, `COMP_LINE` and `COMPREPLY`), `BASH_SOURCE`,
-`declare -F`, every `set -o` option (`noclobber` acts; the others are kept for
+`declare -F`, error messages located like bash's (`script.sh: line 3: …`,
+or `bsh: …` at the prompt), every `set -o` option (`noclobber` acts; the others are kept for
 scripts that set them), and zsh-only expansions like `${(k)a}`, which, as in
 bash, only fail when they run. `BASH_VERSION` reports 5.2 so that scripts
 checking for bash run.
@@ -170,8 +175,8 @@ internal/history/          SQLite store, search, suggestions, bash/zsh import
 
 ## Known limitations
 
-- Some bash builtins aren't implemented yet (`bind`, `fc`, `coproc`, parts
-  of `shopt`). `complete -D/-E/-I` are accepted but ignored.
+- Some bash builtins aren't implemented yet (`bind`, parts of `shopt`).
+  `complete -D/-E/-I` are accepted but ignored.
 - A job stopped with `Ctrl‑Z` while a shell function or loop runs only stops
   the program; the rest of the function or loop is abandoned rather than
   resumable with `fg`.

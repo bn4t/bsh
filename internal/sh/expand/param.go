@@ -586,8 +586,8 @@ func (e *expander) paramOp(op string, p param, str string, set bool) (string, er
 		if op == "a" {
 			return flags, nil
 		}
-		// A declare command which recreates the variable.
-		quoted, err := syntax.Quote(str, syntax.LangBash)
+		// A declare command which recreates the variable, quoted like @Q.
+		quoted, err := e.paramOp("Q", p, str, true)
 		if err != nil {
 			return "", err
 		}

@@ -383,7 +383,7 @@ func runJobProcess(ctx context.Context, g *jobGroup, hc HandlerContext, killTime
 			hc.runner.reportBgStart(0)
 			return runScriptENOEXEC(ctx, hc, killTimeout, path, args)
 		}
-		fmt.Fprintf(hc.Stderr, "bsh: %s: %v\n", args[0], err)
+		fmt.Fprintf(hc.Stderr, "%s%s: %v\n", hc.shellErrPrefix(), args[0], err)
 		return ExitStatus(126)
 	}
 	hc.runner.reportBgStart(proc.pid)

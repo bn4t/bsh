@@ -53,6 +53,10 @@ type Shell struct {
 	compTried         map[string]bool      // commands whose completion script was looked for
 	compHelpersLoaded bool                 // bash-completion's helpers are defined
 
+	// fcRan is the command fc ran, which history records instead of the
+	// line which ran fc.
+	fcRan string
+
 	lastStatus   int
 	lastDuration time.Duration
 	cmdNumber    int
@@ -92,8 +96,10 @@ func New(opts Options) (*Shell, error) {
 		interp.Env(expand.ListEnviron(env...)),
 		interp.StdIO(os.Stdin, os.Stdout, os.Stderr),
 		interp.Interactive(opts.Interactive),
+		interp.ErrorPrefixes(true),
 		interp.Params(params...),
 		interp.Builtin("history", sh.historyHandler),
+		interp.Builtin("fc", sh.fcHandler),
 		interp.Builtin("compgen", sh.compgenHandler),
 		interp.Builtin("complete", sh.completeHandler),
 		interp.Builtin("compopt", sh.completeHandler),
@@ -176,11 +182,17 @@ func (sh *Shell) parse(r io.Reader, label string) (*syntax.File, bool) {
 	if err != nil {
 		var pe syntax.ParseError
 		if errors.As(err, &pe) {
-			loc := pe.Pos.String()
-			if label != "" {
-				loc = label + ":" + loc
+			// Located like bash's syntax errors.
+			switch line := pe.Pos.Line(); {
+			case label == "" && sh.opts.Interactive:
+				fmt.Fprintf(os.Stderr, "%s: %s\n", sh.name(), pe.Text)
+			case label == "":
+				fmt.Fprintf(os.Stderr, "%s: line %d: %s\n", sh.name(), line, pe.Text)
+			case label == "-c" || label == "PROMPT_COMMAND":
+				fmt.Fprintf(os.Stderr, "%s: %s: line %d: %s\n", sh.name(), label, line, pe.Text)
+			default:
+				fmt.Fprintf(os.Stderr, "%s: line %d: %s\n", label, line, pe.Text)
 			}
-			fmt.Fprintf(os.Stderr, "bsh: %s: %s\n", loc, pe.Text)
 		} else {
 			fmt.Fprintf(os.Stderr, "bsh: %v\n", err)
 		}
@@ -545,6 +557,9 @@ func (sh *Shell) execLine(ctx context.Context, line string) bool {
 		if msg := signalMessages[syscall.Signal(status-128)]; msg != "" {
 			fmt.Fprintln(os.Stderr, msg)
 		}
+	}
+	if sh.fcRan != "" {
+		line, sh.fcRan = sh.fcRan, ""
 	}
 	sh.record(line, cwd, status, start, sh.lastDuration)
 	return exited

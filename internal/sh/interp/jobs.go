@@ -360,7 +360,7 @@ func (r *Runner) finishForegroundJob(ctx context.Context, g *jobGroup, node synt
 		r.exit = exitStatus{code: stopStatus, discarding: true}
 	case errors.Is(cause, errJobInterrupted):
 		r.exit = exitStatus{code: 130, discarding: true}
-		r.errf("\n") // move past the ^C the terminal echoed
+		r.notef("\n") // move past the ^C the terminal echoed
 	}
 	if !g.stoppedInForeground() || g.done() {
 		return
@@ -394,7 +394,7 @@ func (r *Runner) finishForegroundJob(ctx context.Context, g *jobGroup, node synt
 		close(done)
 	}()
 	r.bgProcs = append(r.bgProcs, bg)
-	r.errf("\n[%d]+  %-24s%s\n", bg.num, "Stopped", jobText(&r.bgProcs[len(r.bgProcs)-1]))
+	r.notef("\n[%d]+  %-24s%s\n", bg.num, "Stopped", jobText(&r.bgProcs[len(r.bgProcs)-1]))
 }
 
 func (r *Runner) fgBuiltin(ctx context.Context, args []string) exitStatus {
@@ -427,14 +427,14 @@ func (r *Runner) fgBuiltin(ctx context.Context, args []string) exitStatus {
 		changed := g.changedCh()
 		if g.stoppedInForeground() {
 			bg.reportedStop = true
-			r.errf("\n[%d]+  %-24s%s\n", bg.num, "Stopped", jobText(bg))
+			r.notef("\n[%d]+  %-24s%s\n", bg.num, "Stopped", jobText(bg))
 			return exitStatus{code: stopStatus}
 		}
 		select {
 		case <-bg.done:
 			bg.hidden = true // like bash, a job finished in the foreground isn't reported
 			if bg.exit.code == 130 {
-				r.errf("\n") // move past the ^C the terminal echoed
+				r.notef("\n") // move past the ^C the terminal echoed
 			}
 			return *bg.exit
 		case <-changed:

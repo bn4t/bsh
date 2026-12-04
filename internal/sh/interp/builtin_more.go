@@ -4,10 +4,14 @@
 package interp
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"reflect"
 	"strconv"
 	"strings"
+
+	"github.com/bn4t/bsh/internal/sh/syntax"
 )
 
 // waitNext implements wait -n, which waits for the next of the given jobs
@@ -115,4 +119,103 @@ func (r *Runner) callerBuiltin(args []string) exitStatus {
 		r.outf("%d %s\n", line, file)
 	}
 	return exitStatus{}
+}
+
+// typeBuiltin implements type [-afptP] name..., and command -v and -V, which
+// describe names as type -t and type do but print aliases and keywords their
+// own way. It reports the alias, keyword, function, builtin and file a name
+// is, in the order the shell looks for them: all of them with -a, else the
+// first. -f skips functions, -p prints only paths, and -P searches $PATH even
+// for names that are something else.
+func (r *Runner) typeBuiltin(name string, args []string) exitStatus {
+	var all, noFuncs bool
+	mode := "" // "-t", "-p", "-P", or "-v" and "-V" for command
+	if name == "command" {
+		mode, args = args[0], args[1:]
+	} else {
+		fp := flagParser{remaining: args}
+		for fp.more() {
+			switch flag := fp.flag(); flag {
+			case "-a":
+				all = true
+			case "-f":
+				noFuncs = true
+			case "-p", "-P", "-t":
+				mode = flag
+			default:
+				r.errf("type: %s: invalid option\n", flag)
+				r.errf("type: usage: type [-afptP] name [name ...]\n")
+				return exitStatus{code: 2}
+			}
+		}
+		args = fp.args()
+	}
+	var exit exitStatus
+	anyFound := false
+	for _, arg := range args {
+		// matches are kind and description pairs, as type -t and type print them.
+		var matches [][2]string
+		if mode != "-P" {
+			if als, ok := r.alias[arg]; ok && r.opts[optExpandAliases] {
+				desc := fmt.Sprintf("%s is aliased to `%s'", arg, als)
+				if mode == "-v" {
+					desc = fmt.Sprintf("alias %s=%s", arg, singleQuoted(als.String()))
+				}
+				matches = append(matches, [2]string{"alias", desc})
+			}
+			if syntax.IsKeyword(arg) {
+				matches = append(matches, [2]string{"keyword", arg + " is a shell keyword"})
+			}
+			if body := r.Funcs[arg]; body != nil && !noFuncs {
+				var buf bytes.Buffer
+				syntax.NewPrinter().Print(&buf, body)
+				matches = append(matches, [2]string{"function", fmt.Sprintf("%s is a function\n%s ()\n%s", arg, arg, buf.String())})
+			}
+			if r.isBuiltin(arg) {
+				matches = append(matches, [2]string{"builtin", arg + " is a shell builtin"})
+			}
+		}
+		if mode == "-p" && len(matches) > 0 && !all {
+			continue // not a file: nothing to print, but found
+		}
+		if mode == "-p" || mode == "-P" {
+			matches = nil
+		}
+		var paths []string
+		if all || len(matches) == 0 {
+			paths = lookPathAll(r.Dir, r.writeEnv, arg)
+		}
+		for _, path := range paths {
+			matches = append(matches, [2]string{"file", arg + " is " + path})
+		}
+		if len(matches) == 0 {
+			exit.code = 1
+			if mode == "" || mode == "-V" {
+				r.errf("%s: %s: not found\n", name, arg)
+			}
+			continue
+		}
+		anyFound = true
+		if !all {
+			matches = matches[:1]
+		}
+		for _, m := range matches {
+			switch {
+			case mode == "-t":
+				r.outf("%s\n", m[0])
+			case m[0] == "file" && mode != "" && mode != "-V":
+				r.outf("%s\n", strings.TrimPrefix(m[1], arg+" is "))
+			case mode == "-v" && m[0] != "alias":
+				r.outf("%s\n", arg)
+			default:
+				r.outf("%s\n", m[1])
+			}
+		}
+	}
+	if name == "command" {
+		// command -v and -V succeed if they found any of the names.
+		exit = exitStatus{}
+		exit.oneIf(!anyFound)
+	}
+	return exit
 }

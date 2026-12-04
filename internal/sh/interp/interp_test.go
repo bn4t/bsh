@@ -234,7 +234,7 @@ var runTests = []runTest{
 	{"[ ! -n = x ]; echo $?", "0\n"},
 	{"[ -n -a -n ] && echo y", "y\n"},
 	{`[ a \< b ] && test b \> a && echo y`, "y\n"},
-	{"[ 1 -eq a ]; echo $?", "1:1: [: a: integer expected\n2\n #IGNORE bash prefixes the line"},
+	{"[ 1 -eq a ]; echo $?", "1:1: [: a: integer expression expected\n2\n #IGNORE bash prefixes the line"},
 	{`test " 3 " -gt -2 && echo y`, "y\n"},
 	// zsh syntax bash only rejects when expanding it
 	{"if false; then echo ${(k)a[@]} ${=x} ${${x}}; fi; echo ok", "ok\n"},
@@ -298,7 +298,7 @@ var runTests = []runTest{
 	{"umask -; echo $?", "0\n"},
 	{"type -", "type: -: not found\nexit status 1 #JUSTERR"},
 	{"jobs -", "jobs: -: no such job\nexit status 1 #JUSTERR"},
-	{"shopt -", "shopt: invalid option name \"-\"\nexit status 1 #JUSTERR"},
+	{"shopt -", "shopt: -: invalid shell option name\nexit status 1 #JUSTERR"},
 	{"trap 'echo x' EXIT; trap - EXIT", ""},
 	{"set + -o pipefail a; [[ -o pipefail ]] && echo on; echo \"$@\"", "on\na\n"},
 	{"set -- + a; echo \"$@\"", "+ a\n"},
@@ -958,11 +958,11 @@ var runTests = []runTest{
 	},
 	{
 		`a=hello; echo "${a@A}"`,
-		"a=hello\n #IGNORE bash always single-quotes",
+		"a='hello'\n",
 	},
 	{
 		`export e=1; echo "${e@A}"`,
-		"declare -x e=1\n #IGNORE bash always single-quotes",
+		"declare -x e='1'\n",
 	},
 	{
 		`export e; echo "[${e@A}]"`,
@@ -1452,7 +1452,7 @@ var runTests = []runTest{
 	},
 	{
 		"cd noexist",
-		"cd: no such file or directory: \"noexist\"\nexit status 1 #JUSTERR",
+		"cd: noexist: No such file or directory\nexit status 1 #JUSTERR",
 	},
 	{
 		"mkdir -p a/b && cd a && cd b && cd ../..",
@@ -1460,7 +1460,7 @@ var runTests = []runTest{
 	},
 	{
 		">a && cd a",
-		"cd: no such file or directory: \"a\"\nexit status 1 #JUSTERR",
+		"cd: a: Not a directory\nexit status 1 #JUSTERR",
 	},
 	{
 		`[[ $PWD == "$(pwd)" ]]`,
@@ -1530,7 +1530,7 @@ var runTests = []runTest{
 	{"pushd", "pushd: no other directory\nexit status 1 #JUSTERR"},
 	{"pushd -n", ""},
 	{"pushd foo bar", "pushd: too many arguments\nexit status 2 #JUSTERR"},
-	{"pushd does-not-exist; set -- $(dirs); echo $#", "pushd: no such file or directory: \"does-not-exist\"\n1\n #IGNORE"},
+	{"pushd does-not-exist; set -- $(dirs); echo $#", "pushd: does-not-exist: No such file or directory\n1\n #IGNORE"},
 	{"mkdir a; pushd a >/dev/null; set -- $(dirs); echo $#", "2\n"},
 	{"mkdir a; set -- $(pushd a); echo $#", "2\n"},
 	{`mkdir a; cd a; [[ $(dirs) == "$PWD" ]]`, ""},
@@ -1554,7 +1554,7 @@ var runTests = []runTest{
 	},
 	{
 		"mkdir a; pushd a >/dev/null; pushd >/dev/null; rm -r a; pushd",
-		"pushd: no such file or directory: ABS_PATH_A\nexit status 1 #JUSTERR",
+		"pushd: ABS_PATH_A: No such file or directory\nexit status 1 #JUSTERR",
 	},
 	{
 		`old=$(dirs); mkdir a; pushd -n a >/dev/null; set -- $(dirs); [[ $1 == "$old" ]]`,
@@ -1579,7 +1579,7 @@ var runTests = []runTest{
 	},
 	{
 		"mkdir a; pushd a >/dev/null; pushd >/dev/null; rm -r a; popd",
-		"popd: no such file or directory: ABS_PATH_A\nexit status 1 #JUSTERR",
+		"popd: ABS_PATH_A: No such file or directory\nexit status 1 #JUSTERR",
 	},
 
 	// binary cmd
@@ -2083,6 +2083,22 @@ read -r l <err; echo "$l"`,
 	{"trap 'echo sub' INT; (trap); echo $(trap -p INT | wc -l)", "trap -- 'echo sub' SIGINT\n1\n"},
 	{"trap x FOO", "trap: FOO: invalid signal specification\nexit status 1 #JUSTERR"},
 	{"echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL; (echo $BASH_SUBSHELL))", "0\n1\n2\n"},
+	// bsh: return without a status returns the last one
+	{"f() { false; return; }; f; echo $?; g() { return; }; false; g; echo $?", "1\n1\n"},
+	// bsh: array elements in test -v, printf -v and read
+	{"declare -A h; h[x]=1; a=(p q); [[ -v h[x] ]] && echo hx; [[ -v h[y] ]] || echo nohy; [[ -v a[1] ]] && echo a1; [[ -v a[2] ]] || echo noa2; [[ -v a[-1] ]] && echo neg", "hx\nnohy\na1\nnoa2\nneg\n"},
+	{"printf -v 'a[1]' x; declare -A h; printf -v 'h[k]' y; read 'b[2]' <<< z; echo \"${a[1]} ${h[k]} ${b[2]}\"", "x y z\n"},
+	// bsh: associative array keys which are not arithmetic
+	{"declare -A h; h[foo.bar]=1; h[a b]=2; h[x:y/z]=3; echo \"${h[foo.bar]} ${h[a b]} ${h[x:y/z]}\"", "1 2 3\n"},
+	// bsh: variables the shell computes are listed by name
+	{"echo ${!BASH_VERS*}", "BASH_VERSINFO BASH_VERSION\n"},
+	// bsh: type and command -V
+	{"f() { :; }; type -t f; command -V f | head -1; command -v nosuch f; echo $?", "function\nf is a function\nf\n0\n"},
+	// bsh: coprocesses
+	{"coproc cat; echo abc >&${COPROC[1]}; exec {COPROC[1]}>&-; cat <&${COPROC[0]}; wait $COPROC_PID; echo $?", "abc\n0\n"},
+	{"coproc NAME { read x; echo \"got $x\"; }; echo hi >&${NAME[1]}; read -u ${NAME[0]} y; echo \"$y\"", "got hi\n"},
+	// bsh: $! in subshells
+	{"sleep 0.1 & p=$!; [[ $(echo $!) == \"$p\" ]] && echo ok; wait", "ok\n"},
 	// bsh: wait -n
 	{"sleep 0.2 & (exit 3) & wait -n; echo $?", "3\n"},
 	{
@@ -3596,7 +3612,7 @@ done <<< 2`,
 	{"shopt extglob | grep 'off' | wc -l | tr -d ' '", "1\n"},
 	{
 		"shopt inherit_errexit",
-		"inherit_errexit     \ton\n",
+		"inherit_errexit\ton\n",
 	},
 	{
 		"shopt -o -s pipefail; shopt -o pipefail | grep -q 'on$'",
@@ -3608,15 +3624,15 @@ done <<< 2`,
 	},
 	{
 		"shopt pipefail",
-		"shopt: invalid option name \"pipefail\"\nexit status 1 #JUSTERR",
+		"shopt: pipefail: invalid shell option name\nexit status 1 #JUSTERR",
 	},
 	{
 		"shopt -s pipefail",
-		"shopt: invalid option name \"pipefail\"\nexit status 1 #JUSTERR",
+		"shopt: pipefail: invalid shell option name\nexit status 1 #JUSTERR",
 	},
 	{
 		"shopt -o -s extglob",
-		"shopt: invalid option name \"extglob\"\nexit status 1 #JUSTERR",
+		"shopt: extglob: invalid shell option name\nexit status 1 #JUSTERR",
 	},
 	{
 		"shopt -s login_shell",
@@ -3628,11 +3644,11 @@ done <<< 2`,
 	},
 	{
 		"shopt -s nosuchname",
-		"shopt: invalid option name \"nosuchname\"\nexit status 1 #JUSTERR",
+		"shopt: nosuchname: invalid shell option name\nexit status 1 #JUSTERR",
 	},
 	{
 		"shopt -o -s nosuchname",
-		"shopt: invalid option name \"nosuchname\"\nexit status 1 #JUSTERR",
+		"shopt: nosuchname: invalid shell option name\nexit status 1 #JUSTERR",
 	},
 	// shopt -q queries option states without printing
 	{
@@ -3645,7 +3661,7 @@ done <<< 2`,
 	},
 	{
 		"shopt -q nosuchname",
-		"shopt: invalid option name \"nosuchname\"\nexit status 1 #JUSTERR",
+		"shopt: nosuchname: invalid shell option name\nexit status 1 #JUSTERR",
 	},
 	{
 		"shopt -q; echo q=$?",
@@ -3690,8 +3706,8 @@ done <<< 2`,
 		"ab abB\n",
 	},
 	{
-		"shopt -p",
-		"shopt: unsupported option \"-p\"\nexit status 2 #IGNORE",
+		"shopt -s extglob; shopt -p extglob nullglob; shopt -po noclobber",
+		"shopt -s extglob\nshopt -u nullglob\nset +o noclobber\nexit status 1",
 	},
 	{
 		"shopt -q; echo q=$?",
@@ -3776,7 +3792,7 @@ done <<< 2`,
 	{"echo() { :; }; type echo | grep 'is a function'", "echo is a function\n"},
 	{"type $PATH_PROG | grep -q -E ' is (/|[A-Z]:)'", ""},
 	{"type noexist", "type: noexist: not found\nexit status 1 #JUSTERR"},
-	{"type -o echo", "type: invalid option \"-o\"\nexit status 2 #JUSTERR"},
+	{"type -o echo", "type: -o: invalid option\ntype: usage: type [-afptP] name [name ...]\nexit status 2 #JUSTERR"},
 	{"PATH=/; type $PATH_PROG", "type: " + pathProg + ": not found\nexit status 1 #JUSTERR"},
 	{"shopt -s expand_aliases; alias interp_foo='bar baz'\ntype interp_foo", "interp_foo is aliased to `bar baz'\n"},
 	{"alias interp_foo='bar baz'\ntype interp_foo", "type: interp_foo: not found\nexit status 1 #JUSTERR"},
@@ -5274,6 +5290,10 @@ echo "${m[k]}"; declare -p a || echo unset`,
 	{"{ time echo -n; } |& wc | tr -s ' '", " 4 6 42\n"},
 	{"{ time -p; } |& wc | tr -s ' '", " 3 6 29\n"},
 	{"{ time -p echo -n; } |& wc | tr -s ' '", " 3 6 29\n"},
+	{"TIMEFORMAT='%0R|%%'; { time true; } 2>&1", "0|%\n"},
+	{"TIMEFORMAT=; { time true; } 2>&1", ""},
+	{"{ time echo out; } 2>/dev/null", "out\n"},
+	{"TIMEFORMAT=%x; time true", "TIMEFORMAT: `x': invalid format character\n"},
 
 	// exec
 	{"exec", ""},
@@ -5806,23 +5826,23 @@ touch go; until [[ -e done ]]; do :; done; cat st; echo "$x"`,
 	// Note that these will succeed if we're root.
 	{
 		`mkdir a; chmod 0000 a; cd a`,
-		"cd: permission denied: \"a\"\nexit status 1 #JUSTERR",
+		"cd: a: Permission denied\nexit status 1 #JUSTERR",
 	},
 	{
 		`mkdir a; chmod 0222 a; cd a`,
-		"cd: permission denied: \"a\"\nexit status 1 #JUSTERR",
+		"cd: a: Permission denied\nexit status 1 #JUSTERR",
 	},
 	{
 		`mkdir a; chmod 0444 a; cd a`,
-		"cd: permission denied: \"a\"\nexit status 1 #JUSTERR",
+		"cd: a: Permission denied\nexit status 1 #JUSTERR",
 	},
 	{
 		`mkdir a; chmod 0010 a; cd a`,
-		"cd: permission denied: \"a\"\nexit status 1 #JUSTERR",
+		"cd: a: Permission denied\nexit status 1 #JUSTERR",
 	},
 	{
 		`mkdir a; chmod 0001 a; cd a`,
-		"cd: permission denied: \"a\"\nexit status 1 #JUSTERR",
+		"cd: a: Permission denied\nexit status 1 #JUSTERR",
 	},
 	{
 		`unset UID`,
@@ -6385,7 +6405,7 @@ func TestRunnerRun(t *testing.T) {
 
 			// Some builtins like "pushd" can show absolute paths as part of error messages.
 			// Allow a very simple search-and-replace for the equivalent to "$PWD/a".
-			want := strings.ReplaceAll(c.want, "ABS_PATH_A", fmt.Sprintf("%q", filepath.Join(tdir, "a")))
+			want := strings.ReplaceAll(c.want, "ABS_PATH_A", filepath.Join(tdir, "a"))
 
 			if i := strings.Index(want, " #"); i >= 0 {
 				want = want[:i]
@@ -7693,4 +7713,61 @@ func TestRunnerNonFileStdin(t *testing.T) {
 	}
 	// TODO: just like with heredocs, the first print_ok call consumes all stdin.
 	qt.Assert(t, qt.Equals(cb.String(), "a\nexec ok\nb\nexec ok\nc\nexec ok\n"))
+}
+
+// TestErrorPrefixes checks that errors name the file and line like bash's,
+// including in functions, eval and sourced files, and only the shell's name
+// in an interactive shell.
+func TestErrorPrefixes(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	lib := dir + "/lib.sh"
+	if err := os.WriteFile(lib, []byte("libf() {\n  cd /no-lib\n}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	script := `echo start
+cd /no-main
+f() {
+  cd /no-func
+}
+f
+eval 'cd /no-eval'
+source ` + lib + `
+libf
+x=$(cd /no-subst 2>&1); echo "$x"
+eval 'if'
+`
+	run := func(name, mainFile string, interactive bool) string {
+		file, err := syntax.NewParser().Parse(strings.NewReader(script), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out strings.Builder
+		r, err := interp.New(interp.StdIO(nil, &out, &out), interp.ErrorPrefixes(true), interp.Interactive(interactive))
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.SetMainFile(mainFile)
+		r.Run(context.Background(), file)
+		return out.String()
+	}
+	want := `start
+s.sh: line 2: cd: /no-main: No such file or directory
+s.sh: line 4: cd: /no-func: No such file or directory
+s.sh: line 7: cd: /no-eval: No such file or directory
+LIB: line 2: cd: /no-lib: No such file or directory
+s.sh: line 10: cd: /no-subst: No such file or directory
+s.sh: eval: line 11: ` + "`if` must be followed by a statement list" + `
+`
+	if got := run("s.sh", "s.sh", false); got != strings.ReplaceAll(want, "LIB", lib) {
+		t.Errorf("script:\n%s", got)
+	}
+	// Without a file, as with -c, the name is $0.
+	if got := run("sh0", "", false); !strings.Contains(got, "sh0: line 2: cd: /no-main:") {
+		t.Errorf("-c:\n%s", got)
+	}
+	if got := run("bsh", "", true); !strings.Contains(got, "\nbsh: cd: /no-main: No such file or directory\n") ||
+		!strings.Contains(got, "\nbsh: cd: /no-lib:") {
+		t.Errorf("interactive:\n%s", got)
+	}
 }

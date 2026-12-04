@@ -4,6 +4,7 @@
 package interp
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/syntax"
 )
 
@@ -21,6 +23,9 @@ import (
 type extraFD struct {
 	r stdinFile // nil if not open for reading
 	w io.Writer // nil if not open for writing
+
+	// cloexec keeps programs from inheriting it, like a coprocess's pipe.
+	cloexec bool
 }
 
 // firstVarFD is the lowest descriptor allocated for {var}>file, like bash.
@@ -69,7 +74,7 @@ func (r *Runner) setFD(n int, rd stdinFile, w io.Writer) {
 	if r.fds == nil {
 		r.fds = make(map[int]extraFD)
 	}
-	r.fds[n] = extraFD{rd, w}
+	r.fds[n] = extraFD{r: rd, w: w}
 }
 
 // redirFD resolves the descriptor a redirection applies to: its number,
@@ -89,7 +94,11 @@ func (r *Runner) redirFD(rd *syntax.Redirect) (int, error) {
 		if rd.Op == syntax.DplOut || rd.Op == syntax.DplIn {
 			if arg := r.literal(rd.Word); arg == "-" {
 				// {var}>&- closes the descriptor the variable holds.
-				n, err := strconv.Atoi(r.envGet(name))
+				val := r.envGet(name)
+				if base, sub, ok := cutElemSubscript(name); ok {
+					val, _ = r.lookupElem(base, sub)
+				}
+				n, err := strconv.Atoi(val)
 				if err != nil {
 					return 0, fmt.Errorf("%s: ambiguous redirect", val)
 				}
@@ -166,6 +175,9 @@ func (r *Runner) extraFiles() (files []*os.File, started, done func(), err error
 	done = copiers.Wait
 	for _, n := range slices.Sorted(maps.Keys(r.fds)) {
 		fd := r.fds[n]
+		if fd.cloexec {
+			continue
+		}
 		var f *os.File
 		switch {
 		case fd.r != nil:
@@ -194,4 +206,81 @@ func (r *Runner) extraFiles() (files []*os.File, started, done func(), err error
 		files = append(files, f)
 	}
 	return files, started, done, nil
+}
+
+// coproc starts a coprocess like bash: the command runs in the background
+// with its stdin and stdout connected to pipes, whose other ends the shell
+// gets as descriptors NAME[1] and NAME[0]; NAME_PID is its process ID.
+// NAME defaults to COPROC.
+func (r *Runner) coproc(ctx context.Context, cc *syntax.CoprocClause) {
+	name := "COPROC"
+	if cc.Name != nil {
+		name = r.literal(cc.Name)
+	}
+	if !syntax.ValidName(name) {
+		r.errf("coproc: `%s': not a valid identifier\n", name)
+		r.exit.code = 1
+		return
+	}
+	inR, inW, err := os.Pipe()
+	if err != nil {
+		r.errf("coproc: %v\n", err)
+		r.exit.code = 1
+		return
+	}
+	outR, outW, err := os.Pipe()
+	if err != nil {
+		inR.Close()
+		inW.Close()
+		r.errf("coproc: %v\n", err)
+		r.exit.code = 1
+		return
+	}
+	// The job holds its ends until it is done, so that the shell reads
+	// EOF from it then.
+	oldIn, oldOut, n := r.stdin, r.stdout, len(r.holds)
+	r.stdin, r.stdout = inR, outW
+	r.hold(inR, inR)
+	r.hold(outW, outW)
+	st := *cc.Stmt
+	st.Background = true
+	r.stmt(ctx, &st)
+	r.releaseHolds(n)
+	r.stdin, r.stdout = oldIn, oldOut
+
+	// Like bash, the descriptors are taken from 63 down.
+	var fds []int
+	for fd := 63; fd >= firstVarFD && len(fds) < 2; fd-- {
+		if _, used := r.fds[fd]; !used {
+			fds = append(fds, fd)
+		}
+	}
+	if len(fds) < 2 {
+		outR.Close()
+		inW.Close()
+		r.errf("coproc: no free file descriptors\n")
+		r.exit.code = 1
+		return
+	}
+	r.setFD(fds[0], outR, nil) // copies the shared map
+	r.fds[fds[0]] = extraFD{r: outR, cloexec: true}
+	r.fds[fds[1]] = extraFD{w: inW, cloexec: true}
+	if r.coprocFiles == nil {
+		r.coprocFiles = make(map[int]*os.File)
+	}
+	r.coprocFiles[fds[0]], r.coprocFiles[fds[1]] = outR, inW
+	r.setVar(name, expand.Variable{Set: true, Kind: expand.Indexed,
+		List: []string{strconv.Itoa(fds[0]), strconv.Itoa(fds[1])}})
+	r.setVarString(name+"_PID", r.lookupVar("!").String())
+}
+
+// closeCoprocFDs closes the coprocess pipe ends which exec closed or
+// replaced, so that e.g. the coprocess reads EOF.
+func (r *Runner) closeCoprocFDs() {
+	for fd, f := range r.coprocFiles {
+		if cur, ok := r.fds[fd]; !ok || (cur.r != f && cur.w != io.Writer(f)) {
+			f.Close()
+			delete(r.coprocFiles, fd)
+		}
+	}
 }
