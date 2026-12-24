@@ -240,6 +240,7 @@ func TestExpandHistoryLeavesShellSyntax(t *testing.T) {
 
 func TestFc(t *testing.T) {
 	dir := t.TempDir()
+	t.Setenv("TMPDIR", dir) // for the file being edited, and sed's backup of it
 	sh := newTestShell(t)
 	h, err := history.Open(filepath.Join(dir, "h.db"))
 	if err != nil {
@@ -259,7 +260,8 @@ func TestFc(t *testing.T) {
 		{"fc -lr ec", "3\t ls\n2\t echo two\n", ""},
 		{"fc -l 3 2", "3\t ls\n2\t echo two\n", ""},
 		{"fc -s two=2 echo", "2\n", "echo 2\n"},
-		{"fc -e 'sed -i s/one/1/' 1", "1\n", "echo 1\n"},
+		// GNU and BSD sed only agree on -i with a suffix.
+		{"fc -e 'sed -i.bak s/one/1/' 1", "1\n", "echo 1\n"},
 		{"fc -s nosuch", "", "bsh: line 1: fc: no command found\n"},
 	}
 	for _, tc := range tests {
