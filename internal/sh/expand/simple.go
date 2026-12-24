@@ -1,0 +1,311 @@
+package expand
+
+import (
+	"strings"
+
+	"github.com/bn4t/bsh/internal/sh/internal"
+	"github.com/bn4t/bsh/internal/sh/syntax"
+)
+
+// The functions below are short-cuts for the words which most scripts mostly
+// consist of: literals and expansions, possibly within quotes. They skip the lists of fields and parts which other words need.
+// They must give the same results as [expander.wordField] and
+// [expander.wordFields].
+
+// simpleParts is the maximum number of parts of a simple word.
+const simpleParts = 8
+
+// simpleParam reports whether an expansion is like $x or ${x}, without any
+// operators, for a parameter which holds a single value.
+func simpleParam(pe *syntax.ParamExp) bool {
+	if !plainParam(pe) {
+		return false
+	}
+	switch pe.Param.Value {
+	case "", "@", "*", "LINENO":
+		return false
+	}
+	return true
+}
+
+// plainParam reports whether an expansion only has a parameter's name.
+func plainParam(pe *syntax.ParamExp) bool {
+	return pe.Param != nil && pe.Index == nil && pe.Exp == nil && !pe.Excl && !pe.Length &&
+		pe.Slice == nil && pe.Repl == nil && pe.Names == 0 && pe.Bad == "" && !unsupportedParam(pe)
+}
+
+// charSet is a set of bytes.
+type charSet [256]bool
+
+func newCharSet(chars string) *charSet {
+	var set charSet
+	for i := range len(chars) {
+		set[chars[i]] = true
+	}
+	return &set
+}
+
+// The characters which keep a literal, or the value of a variable, from
+// being used as it is.
+var (
+	// A backslash escapes the next character within double quotes, and a
+	// tilde may be expanded outside of them.
+	quotedChars = newCharSet("\\\x00")
+	wordChars   = newCharSet("\\~\x00")
+	// Arguments are also subject to globbing and brace expansion, and the
+	// variables in them to globbing and splitting.
+	fieldChars = newCharSet("\\~*?[{\x00")
+	globChars  = newCharSet("*?[")
+	splitChars = newCharSet(defaultIFS + "*?[")
+)
+
+// in reports whether s has any of the characters.
+func (set *charSet) in(s string) bool {
+	for i := range len(s) {
+		if set[s[i]] {
+			return true
+		}
+	}
+	return false
+}
+
+// simplePart reports whether a part of a word is simple, where chars may not
+// be in an unquoted literal. quoted is set within double quotes.
+func simplePart(wp syntax.WordPart, chars *charSet, quoted bool) bool {
+	switch wp := wp.(type) {
+	case *syntax.Lit:
+		if quoted {
+			chars = quotedChars
+		}
+		return !chars.in(wp.Value)
+	case *syntax.SglQuoted:
+		return !quoted && !wp.Dollar
+	case *syntax.DblQuoted:
+		if quoted {
+			return false
+		}
+		for _, part := range wp.Parts {
+			if !simplePart(part, chars, true) {
+				return false
+			}
+		}
+		return true
+	case *syntax.ParamExp, *syntax.CmdSubst, *syntax.ArithmExp:
+		return true
+	}
+	return false
+}
+
+// joiner concatenates up to [simpleParts] strings.
+type joiner struct {
+	strs [simpleParts]string
+	n    int
+	size int
+}
+
+func (j *joiner) add(s string) {
+	if s != "" {
+		j.strs[j.n] = s
+		j.n++
+		j.size += len(s)
+	}
+}
+
+func (j *joiner) String() string {
+	switch j.n {
+	case 0:
+		return ""
+	case 1:
+		return j.strs[0]
+	case 2:
+		return j.strs[0] + j.strs[1]
+	}
+	return strings.Join(j.strs[:j.n], "")
+}
+
+// countParts returns the number of parts of a word, including within quotes.
+func countParts(wps []syntax.WordPart) int {
+	n := len(wps)
+	for _, wp := range wps {
+		if dq, ok := wp.(*syntax.DblQuoted); ok {
+			n += len(dq.Parts)
+		}
+	}
+	return n
+}
+
+// simpleValue expands a parameter expansion into a single string.
+func (e *expander) simpleValue(pe *syntax.ParamExp, quoted bool) (string, error) {
+	if simpleParam(pe) {
+		if vr := e.Env.Get(pe.Param.Value); vr.Kind == String && vr.Set {
+			return vr.Str, nil
+		}
+	}
+	return e.paramExp(pe, quoted)
+}
+
+// simpleAdd expands a simple part of a word.
+func (e *expander) simpleAdd(j *joiner, wp syntax.WordPart, quoted bool) error {
+	switch wp := wp.(type) {
+	case *syntax.Lit:
+		j.add(wp.Value)
+	case *syntax.SglQuoted:
+		j.add(wp.Value)
+	case *syntax.DblQuoted:
+		for _, part := range wp.Parts {
+			if err := e.simpleAdd(j, part, true); err != nil {
+				return err
+			}
+		}
+	case *syntax.ParamExp:
+		val, err := e.simpleValue(wp, quoted)
+		if err != nil {
+			return err
+		}
+		j.add(val)
+	case *syntax.CmdSubst:
+		val, err := e.cmdSubst(wp)
+		if err != nil {
+			return err
+		}
+		j.add(val)
+	case *syntax.ArithmExp:
+		val, err := e.arithmExpansion(wp)
+		if err != nil {
+			return err
+		}
+		j.add(val)
+	}
+	return nil
+}
+
+// simpleWord expands a word into a single field if it is a simple one, like
+// [expander.wordField] and [expander.fieldJoin]. ok is false otherwise.
+func (e *expander) simpleWord(word *syntax.Word) (_ string, ok bool, _ error) {
+	if len(word.Parts) == 1 {
+		switch wp := word.Parts[0].(type) {
+		case *syntax.Lit:
+			return wp.Value, !wordChars.in(wp.Value), nil
+		case *syntax.SglQuoted:
+			return wp.Value, !wp.Dollar, nil
+		}
+	}
+	if countParts(word.Parts) > simpleParts {
+		return "", false, nil
+	}
+	for _, wp := range word.Parts {
+		if !simplePart(wp, wordChars, false) {
+			return "", false, nil
+		}
+	}
+	e.depth++ // like wordField
+	var j joiner
+	for _, wp := range word.Parts {
+		if err := e.simpleAdd(&j, wp, false); err != nil {
+			e.depth--
+			return "", true, err
+		}
+	}
+	e.depth--
+	if j.size > internal.MaxExpandSize {
+		return "", true, errTooLarge
+	}
+	return j.String(), true, nil
+}
+
+// simpleFields expands a word if it is a simple one which results in no more
+// than one field, or "$@", appending to fields. ok is false otherwise.
+//
+// As it may only find out when expanding a variable, it doesn't try longer
+// words with any arithmetic, which would then be evaluated twice.
+func (e *expander) simpleFields(fields []string, word *syntax.Word) (_ []string, ok bool, _ error) {
+	if len(word.Parts) == 1 {
+		wp := word.Parts[0]
+		if dq, ok := wp.(*syntax.DblQuoted); ok && len(dq.Parts) == 1 {
+			wp = dq.Parts[0]
+			if pe, ok := wp.(*syntax.ParamExp); ok && pe.Param != nil && pe.Param.Value == "@" && plainParam(pe) {
+				params := e.Env.Get("@")
+				if params.Kind != Indexed {
+					return fields, false, nil
+				}
+				for _, param := range params.List {
+					e.size += len(param)
+					e.fields++
+					fields = append(fields, param)
+				}
+				return fields, true, nil
+			}
+		}
+		if ae, ok := wp.(*syntax.ArithmExp); ok {
+			val, err := e.arithmExpansion(ae)
+			e.size += len(val)
+			e.fields++
+			return append(fields, val), true, err
+		}
+	}
+	if countParts(word.Parts) > simpleParts {
+		return fields, false, nil
+	}
+	for _, wp := range word.Parts {
+		if !simplePart(wp, fieldChars, false) {
+			return fields, false, nil
+		}
+	}
+	var j joiner
+	quoted := false
+	for _, wp := range word.Parts {
+		switch wp := wp.(type) {
+		case *syntax.Lit:
+			j.add(wp.Value)
+		case *syntax.SglQuoted:
+			quoted = true
+			j.add(wp.Value)
+		case *syntax.DblQuoted:
+			quoted = true
+			for _, part := range wp.Parts {
+				switch part := part.(type) {
+				case *syntax.Lit:
+					j.add(part.Value)
+				case *syntax.ParamExp:
+					if !simpleParam(part) {
+						return fields, false, nil
+					}
+					vr := e.Env.Get(part.Param.Value)
+					if vr.Kind != String || !vr.Set {
+						return fields, false, nil
+					}
+					j.add(vr.Str)
+				default:
+					return fields, false, nil
+				}
+			}
+		case *syntax.ParamExp:
+			if !simpleParam(wp) {
+				return fields, false, nil
+			}
+			vr := e.Env.Get(wp.Param.Value)
+			if vr.Kind != String || !vr.Set || !e.singleField(vr.Str) {
+				return fields, false, nil
+			}
+			j.add(vr.Str)
+		default:
+			return fields, false, nil
+		}
+	}
+	if j.n > 0 || quoted {
+		e.size += j.size
+		e.fields++
+		fields = append(fields, j.String())
+	}
+	return fields, true, nil
+}
+
+// singleField reports whether the value of an unquoted expansion can't be
+// split into fields nor be a pattern.
+func (e *expander) singleField(val string) bool {
+	ifs := e.ifs()
+	if ifs == defaultIFS {
+		return !splitChars.in(val)
+	}
+	return !strings.ContainsAny(val, ifs) && !globChars.in(val)
+}

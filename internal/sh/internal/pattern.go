@@ -25,6 +25,35 @@ func ExtendedPatternMatcher(pat string, mode pattern.Mode) (func(string) bool, e
 	if len(pat) > MaxPatternSize {
 		return nil, ErrPatternTooLarge
 	}
+	if mode == pattern.EntireString|pattern.ExtendedOperators {
+		if simple, ok := pattern.ParseSimple(pat); ok {
+			return simple.Match, nil
+		}
+	}
+	if len(pat) > MaxCacheKey {
+		return compileMatcher(pat, mode)
+	}
+	res := matchers.Get(matcherKey{pat, mode}, func() matcherResult {
+		match, err := compileMatcher(pat, mode)
+		return matcherResult{match, err}
+	})
+	return res.match, res.err
+}
+
+type matcherKey struct {
+	pat  string
+	mode pattern.Mode
+}
+
+type matcherResult struct {
+	match func(string) bool
+	err   error
+}
+
+var matchers Cache[matcherKey, matcherResult]
+
+// compileMatcher implements [ExtendedPatternMatcher] via regular expressions.
+func compileMatcher(pat string, mode pattern.Mode) (func(string) bool, error) {
 	// Extended pattern matching operators are always on outside of pathname expansion.
 	expr, err := pattern.Regexp(pat, mode)
 	if err != nil {

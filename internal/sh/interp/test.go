@@ -132,10 +132,10 @@ func (r *Runner) binTest(ctx context.Context, op syntax.BinTestOperator, x, y st
 			r.expandErr(internal.ErrPatternTooLarge)
 			return false
 		}
-		if r.shopt("nocasematch") {
+		if r.opts[optNoCaseMatch] {
 			y = "(?i)" + y
 		}
-		re, err := regexp.Compile(y)
+		re, err := internal.CompileRegexp(y)
 		if err != nil {
 			r.exit.code = 2
 			return false

@@ -373,15 +373,7 @@ dispatch:
 			r.out(s)
 			break
 		}
-		for i, arg := range args {
-			if i > 0 {
-				r.out(" ")
-			}
-			r.out(arg)
-		}
-		if newline {
-			r.out("\n")
-		}
+		r.echo(args, newline)
 	case "printf":
 		if len(args) == 0 {
 			return failf(2, "usage: printf format [arguments]\n")
@@ -1345,26 +1337,49 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 	esc := false
 	charStart := 0 // where the character being read starts in line
 
-	stopc := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() {
-		r.stdin.SetReadDeadline(time.Now())
-		close(stopc)
-	})
-	defer func() {
-		if !stop() {
-			// The AfterFunc was started.
-			// Wait for it to complete, and reset the file's deadline.
-			<-stopc
-			r.stdin.SetReadDeadline(time.Time{})
-		}
-	}()
+	// Read one byte at a time, so that we don't consume any input past what
+	// we return, unless we can give it back.
+	buf := r.readAhead.buffer(r.stdin)
+	if len(buf) == 1 { // reading may block
+		stopc := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() {
+			r.stdin.SetReadDeadline(time.Now())
+			close(stopc)
+		})
+		defer func() {
+			if !stop() {
+				// The AfterFunc was started.
+				// Wait for it to complete, and reset the file's deadline.
+				<-stopc
+				r.stdin.SetReadDeadline(time.Time{})
+			}
+		}()
+	}
 	for {
-		// Read one byte at a time, so that we don't consume
-		// any input past what we return.
-		var buf [1]byte
-		n, err := r.stdin.Read(buf[:])
-		if n > 0 {
-			b := buf[0]
+		n, err := r.stdin.Read(buf)
+		if n > 1 && nchars < 0 && !esc && delim >= 0 {
+			// The common case of a line without any escapes.
+			chunk := buf[:n]
+			end := bytes.IndexByte(chunk, byte(delim))
+			if end >= 0 {
+				chunk = chunk[:end]
+			}
+			if raw || bytes.IndexByte(chunk, '\\') < 0 {
+				line = append(line, chunk...)
+				if len(line) > internal.MaxExpandSize {
+					return nil, errReadTooLarge
+				}
+				if end >= 0 {
+					return line, r.readAhead.unread(n - end - 1)
+				}
+				charStart = len(line)
+				if err != nil {
+					return line, err
+				}
+				continue
+			}
+		}
+		for i, b := range buf[:n] {
 			switch {
 			case !raw && b == '\\' && !esc:
 				line = append(line, b)
@@ -1376,7 +1391,7 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 				charStart = len(line)
 				esc = false
 			case !esc && int(b) == delim:
-				return line, nil
+				return line, r.readAhead.unread(n - i - 1)
 			default:
 				line = append(line, b)
 				esc = false
@@ -1384,7 +1399,7 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 				if utf8.FullRune(line[charStart:]) {
 					charStart = len(line)
 					if nchars--; nchars == 0 {
-						return line, nil
+						return line, r.readAhead.unread(n - i - 1)
 					}
 				}
 			}

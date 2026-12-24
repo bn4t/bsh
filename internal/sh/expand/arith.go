@@ -24,6 +24,11 @@ import (
 // Unlike in Bash, each word in expr is only expanded once evaluation reaches
 // it, and is then evaluated as a separate expression.
 func Arithm(cfg *Config, expr syntax.ArithmExpr) (int, error) {
+	if cfg != nil {
+		if n, ok := quickArithm(cfg.Env, expr); ok {
+			return int(n), nil
+		}
+	}
 	e := newExpander(cfg)
 	defer e.release()
 	return e.arithm(expr)
@@ -32,6 +37,9 @@ func Arithm(cfg *Config, expr syntax.ArithmExpr) (int, error) {
 // arithmExp evaluates an expression within an expansion like $((expr)) or
 // ${x:offset}, where any error is fatal, unlike in an arithmetic command.
 func (e *expander) arithmExp(expr syntax.ArithmExpr) (int, error) {
+	if n, ok := quickArithm(e.Env, expr); ok {
+		return int(n), nil
+	}
 	n, err := e.arithm(expr)
 	return n, internal.Fatal(err)
 }
@@ -53,6 +61,11 @@ func (e *expander) arithm(expr syntax.ArithmExpr) (int, error) {
 func (e *expander) arithmExpr(expr syntax.ArithmExpr) (int, error) {
 	switch expr := expr.(type) {
 	case *syntax.Word:
+		if len(expr.Parts) == 1 {
+			if lit, ok := expr.Parts[0].(*syntax.Lit); ok && !wordChars.in(lit.Value) {
+				return e.arithmValue(lit.Value) // skip expanding a number or name
+			}
+		}
 		str, err := e.literal(expr)
 		if err != nil {
 			return 0, internal.ArithmExpandError{Err: err}
@@ -250,6 +263,21 @@ func arithmValueExpr(expr syntax.ArithmExpr) bool {
 // Like in Bash, a number too large for 64 bits wraps around.
 // ok is false when s is not a valid number.
 func parseArithmNum(s string) (n int64, ok bool) {
+	// The common case of a small decimal number.
+	if len(s) > 0 && len(s) <= 18 && (s[0] != '0' || len(s) == 1) {
+		for i := range len(s) {
+			d := s[i] - '0'
+			if d > 9 {
+				n = -1
+				break
+			}
+			n = n*10 + int64(d)
+		}
+		if n >= 0 {
+			return n, true
+		}
+		n = 0
+	}
 	neg := false
 	switch {
 	case strings.HasPrefix(s, "+"):
@@ -294,6 +322,10 @@ func parseArithmNum(s string) (n int64, ok bool) {
 	}
 	return n, true
 }
+
+// ParseArithmNum parses a number like in an arithmetic expression, such as 12
+// or 0x1f. ok is false when s is anything else.
+func ParseArithmNum(s string) (n int64, ok bool) { return parseArithmNum(s) }
 
 // arithmDigit returns the value of a digit in the given base, using Bash's
 // digit set: 0-9, a-z, A-Z, "@", and "_". Up to base 36, letters are

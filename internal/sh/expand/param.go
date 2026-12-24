@@ -6,7 +6,6 @@ package expand
 import (
 	"fmt"
 	"maps"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -64,7 +63,7 @@ func (e *expander) joinElems(elems []string, star bool) (string, error) {
 
 // joinsNull reports whether [expander.joinElems] would give an empty string.
 func (e *expander) joinsNull(elems []string, star bool) bool {
-	if len(elems) > 1 && (!star || e.ifs != "") {
+	if len(elems) > 1 && (!star || e.ifs() != "") {
 		return false // joined by a separator
 	}
 	return !slices.ContainsFunc(elems, func(elem string) bool { return elem != "" })
@@ -494,6 +493,15 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 }
 
 func removePattern(str, pat string, fromEnd, shortest, extGlob bool) string {
+	if simple, ok := pattern.ParseSimple(pat); ok {
+		trim := simple.TrimPrefix
+		if fromEnd {
+			trim = simple.TrimSuffix
+		}
+		if res, ok := trim(str, shortest); ok {
+			return res
+		}
+	}
 	var mode pattern.Mode
 	if shortest {
 		mode |= pattern.Shortest
@@ -508,7 +516,7 @@ func removePattern(str, pat string, fromEnd, shortest, extGlob bool) string {
 	switch {
 	case fromEnd && shortest:
 		// use .* to get the right-most shortest match
-		expr = ".*(" + expr + ")$"
+		expr = "(?s:.*)(" + expr + ")$"
 	case fromEnd:
 		// simple suffix
 		expr = "(" + expr + ")$"
@@ -516,7 +524,7 @@ func removePattern(str, pat string, fromEnd, shortest, extGlob bool) string {
 		// simple prefix
 		expr = "^(" + expr + ")"
 	}
-	rx, err := regexp.Compile(expr)
+	rx, err := internal.CompileRegexp(expr)
 	if err != nil {
 		return str
 	}
@@ -737,6 +745,13 @@ func (e *expander) replaceElems(repl *syntax.Replace, elems []string) ([]string,
 	if err != nil {
 		return nil, err
 	}
+	if simple, ok := pattern.ParseSimple(orig); ok {
+		if lit, ok := simple.Literal(); ok {
+			return mapElems(elems, func(elem string) (string, error) {
+				return replaceLiteral(elem, lit, with, anchor, repl.All)
+			})
+		}
+	}
 	rx := compilePattern(orig, anchor, e.ExtGlob)
 	if rx == nil {
 		return elems, nil
@@ -764,6 +779,32 @@ func (e *expander) replaceElems(repl *syntax.Replace, elems []string) ([]string,
 		}
 		return elem, nil
 	})
+}
+
+// replaceLiteral replaces lit with another string, in all places or else in
+// the first one, which an anchor of '#' or '%' requires to be the start or
+// end of the string.
+func replaceLiteral(str, lit, with string, anchor byte, all bool) (string, error) {
+	if all && lit != "" {
+		if n := strings.Count(str, lit); n > 0 &&
+			len(str)+n*(len(with)-len(lit)) > internal.MaxExpandSize {
+			return "", errTooLarge
+		}
+		return strings.ReplaceAll(str, lit, with), nil
+	}
+	switch anchor {
+	case '#':
+		if rest, ok := strings.CutPrefix(str, lit); ok {
+			return with + rest, nil
+		}
+	case '%':
+		if rest, ok := strings.CutSuffix(str, lit); ok {
+			return rest + with, nil
+		}
+	default:
+		return strings.Replace(str, lit, with, 1), nil
+	}
+	return str, nil
 }
 
 // cutAnchor removes and returns the first byte of an expanded pattern
@@ -821,15 +862,19 @@ func (e *expander) caseConvElems(op syntax.ParExpOperator, arg string, elems []s
 	}
 	all := op == syntax.UpperAll || op == syntax.LowerAll
 
-	// empty string means '?'; nothing to do there
-	rx := compilePattern(arg, 0, e.ExtGlob)
-	if rx == nil {
-		return elems, nil
+	// An empty pattern matches any character, like '?'.
+	match := func(string) bool { return true }
+	if arg != "" {
+		rx := compilePattern(arg, 0, e.ExtGlob)
+		if rx == nil {
+			return elems, nil
+		}
+		match = rx.MatchString
 	}
 	return mapElems(elems, func(elem string) (string, error) {
 		rs := []rune(elem)
 		for ri, r := range rs {
-			if rx.MatchString(string(r)) {
+			if match(string(r)) {
 				rs[ri] = caseFunc(r)
 			}
 			if !all {
@@ -905,6 +950,9 @@ func (e *expander) assignElem(name string, vr Variable, idx syntax.ArithmExpr, v
 	if !ok {
 		return fmt.Errorf("environment is read-only")
 	}
+	if name == "IFS" {
+		e.ifs() // setting an element only affects later expansions
+	}
 	arrayWise := listIndex(idx)
 	if arrayWise {
 		// ${a[@]=val} assigns the element at index zero.
@@ -923,6 +971,9 @@ func (e *expander) assignElem(name string, vr Variable, idx syntax.ArithmExpr, v
 				return err
 			}
 		}
+		if es, ok := wenv.(internal.ElemSetter); ok && es.SetElem(name, true, 0, key, val) {
+			return nil
+		}
 		vr.Map = maps.Clone(vr.Map)
 		if vr.Map == nil {
 			vr.Map = make(map[string]string, 1)
@@ -939,6 +990,9 @@ func (e *expander) assignElem(name string, vr Variable, idx syntax.ArithmExpr, v
 			if i, ok = internal.IndexedAbs(vr.List, vr.Indexes, i); !ok {
 				return fmt.Errorf("negative array index")
 			}
+		}
+		if es, ok := wenv.(internal.ElemSetter); ok && es.SetElem(name, false, i, "", val) {
+			return nil
 		}
 		list, indexes := slices.Clone(vr.List), slices.Clone(vr.Indexes)
 		if vr.Kind == String && vr.IsSet() {

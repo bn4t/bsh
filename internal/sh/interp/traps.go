@@ -305,14 +305,19 @@ func (r *Runner) trapApplies(name string, inherit int) (string, bool) {
 
 // debugTrap runs the DEBUG trap before a simple command, and records the
 // command for BASH_COMMAND.
-func (r *Runner) debugTrap(ctx context.Context, cm syntax.Command) {
+func (r *Runner) debugTrap(ctx context.Context, cm syntax.Command) (ran bool) {
 	if r.handlingTrap {
-		return
+		return false
 	}
 	r.curCmd = cm
+	if len(r.traps) == 0 {
+		return false
+	}
 	if cmd, ok := r.trapApplies("DEBUG", optFuncTrace); ok {
 		r.runTrap(ctx, cmd, "DEBUG")
+		return true
 	}
+	return false
 }
 
 // bashCommand returns the command being run, for BASH_COMMAND.

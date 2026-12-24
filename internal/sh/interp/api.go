@@ -158,7 +158,10 @@ type Runner struct {
 	// see [procSubstRegistry]. It must be non-nil.
 	procSubsts *procSubstRegistry
 
-	stdin  stdinFile // e.g. the read end of a pipe
+	stdin stdinFile // e.g. the read end of a pipe
+
+	readAhead readAhead // for [Runner.readLine]
+
 	stdout io.Writer
 	stderr io.Writer
 
@@ -1329,6 +1332,12 @@ const (
 	optNullGlob
 )
 
+// optNoCaseMatch is like the constants above, for an option which is not
+// at a fixed place in the table.
+var optNoCaseMatch = len(posixOptsTable) + slices.IndexFunc(bashOptsTable[:], func(opt bashOpt) bool {
+	return opt.name == "nocasematch"
+})
+
 // Reset returns a runner to its initial state, right before the first call to
 // Run or Reset.
 //
@@ -1620,6 +1629,7 @@ func (r *Runner) Run(ctx context.Context, node syntax.Node) error {
 			r.stdin, r.stdout, r.stderr = r.origStdin, r.origStdout, r.origStderr
 		}
 	}
+	r.writeEnv.disown() // r.Vars shares the arrays
 	maps.Insert(r.Vars, r.writeEnv.Each)
 	// Return the first of: a fatal error, a non-fatal handler error, or the exit code.
 	if err := r.exit.err; err != nil {

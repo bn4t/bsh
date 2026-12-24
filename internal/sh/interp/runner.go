@@ -319,6 +319,21 @@ func (e expandEnv) Set(name string, vr expand.Variable) error {
 	return e.r.setVarIn(name, vr, declPlain)
 }
 
+var (
+	_ internal.ElemSetter = expandEnv{}
+	_ internal.IntVars    = expandEnv{}
+)
+
+func (e expandEnv) IntVar(name string) (int64, bool) { return e.r.intVar(name) }
+
+func (e expandEnv) SetIntVar(name string, val int64) bool {
+	return e.r.setString(name, strconv.FormatInt(val, 10))
+}
+
+func (e expandEnv) SetElem(name string, assoc bool, index int, key, val string) bool {
+	return e.r.setElem(name, assoc, index, key, val)
+}
+
 // Each lists the variables the shell computes, such as RANDOM, before the
 // assigned ones, so that ${!BASH*} and the like list them as in bash.
 func (e expandEnv) Each(fn func(name string, vr expand.Variable) bool) {
@@ -485,72 +500,77 @@ func (r *Runner) stmt(ctx context.Context, st *syntax.Stmt) {
 	if st.Disown || st.Coprocess { // zsh's &| or &!, or mksh's |&
 		r.unsupported()
 	} else if st.Background {
-		r2 := r.bgSubshell()
-		r2.bgJobs = new(sync.WaitGroup)
-		st2 := *st
-		st2.Background = false
-		r2.bgDropHolds = true
-		bg := r.newBgProc()
-		parent, stopAfter := ctx, func() bool { return false }
-		if r.jobsCtx != nil {
-			// The job outlives the statement, keeping only its values.
-			parent = context.WithoutCancel(ctx)
-		}
-		bgCtx, cancel := context.WithCancelCause(parent)
-		if r.jobsCtx != nil {
-			// Like the SIGHUP which Bash sends its jobs when its terminal hangs up.
-			stopAfter = context.AfterFunc(r.jobsCtx, func() { cancel(killSignal(1)) })
-			r2.jobsCtx = nil // nested jobs follow the job which started them
-		}
-		bg.stmt, bg.cancel = &st2, cancel
-		bg.num = r.nextJobNum()
-		if r.jc != nil {
-			// The job gets its own process group, in the background.
-			g := r.jc.newGroup(false)
-			g.cancel = cancel
-			bgCtx = withJobGroup(bgCtx, g)
-			bg.group = g
-		}
-		// A plain command call may amount to starting exactly one external
-		// program, in which case $! expands to its real PID like in other
-		// shells, which fork background statements as child processes.
-		// Only the default exec handler reports a started program; custom
-		// call or exec handlers may run commands in arbitrary ways.
-		if ce, ok := st.Cmd.(*syntax.CallExpr); ok && len(ce.Args) > 0 &&
-			r.execHandlerIsDefault && r.callHandler == nil {
-			bg.started = make(chan int, 1)
-			r2.bgStarted = bg.started
-		}
-		r.bgProcs = append(r.bgProcs, bg)
-		r.bgJobs.Go(func() {
-			r2.Run(bgCtx, &st2)
-			r2.reportBgStart(0) // in case we didn't get to start a program
-			r2.exitSubshell()
-			r2.releaseHolds(0)
-			if sig, ok := context.Cause(bgCtx).(killSignal); ok {
-				r2.exit = exitStatus{code: 128 + uint8(sig)} // like Bash
-			}
-			*bg.exit = r2.exit
-			close(bg.done)
-			// The jobs started within this one, including those of its
-			// subshells, follow its context; release it once they are done.
-			// As each of them waits in turn, this covers all descendants.
-			r2.bgJobs.Wait()
-			stopAfter()
-			cancel(nil)
-		})
-		if r.jc != nil {
-			bgp := &r.bgProcs[len(r.bgProcs)-1]
-			if id := r.bgProcID(bgp); !strings.HasPrefix(id, "g") {
-				r.notef("[%d] %s\n", bgp.num, id)
-			} else {
-				r.notef("[%d]\n", bgp.num)
-			}
-		}
+		r.stmtBackground(ctx, st)
 	} else {
 		r.stmtSync(ctx, st)
 	}
 	r.lastExit = r.exit
+}
+
+// stmtBackground starts a statement as a background job.
+func (r *Runner) stmtBackground(ctx context.Context, st *syntax.Stmt) {
+	r2 := r.bgSubshell()
+	r2.bgJobs = new(sync.WaitGroup)
+	st2 := *st
+	st2.Background = false
+	r2.bgDropHolds = true
+	bg := r.newBgProc()
+	parent, stopAfter := ctx, func() bool { return false }
+	if r.jobsCtx != nil {
+		// The job outlives the statement, keeping only its values.
+		parent = context.WithoutCancel(ctx)
+	}
+	bgCtx, cancel := context.WithCancelCause(parent)
+	if r.jobsCtx != nil {
+		// Like the SIGHUP which Bash sends its jobs when its terminal hangs up.
+		stopAfter = context.AfterFunc(r.jobsCtx, func() { cancel(killSignal(1)) })
+		r2.jobsCtx = nil // nested jobs follow the job which started them
+	}
+	bg.stmt, bg.cancel = &st2, cancel
+	bg.num = r.nextJobNum()
+	if r.jc != nil {
+		// The job gets its own process group, in the background.
+		g := r.jc.newGroup(false)
+		g.cancel = cancel
+		bgCtx = withJobGroup(bgCtx, g)
+		bg.group = g
+	}
+	// A plain command call may amount to starting exactly one external
+	// program, in which case $! expands to its real PID like in other
+	// shells, which fork background statements as child processes.
+	// Only the default exec handler reports a started program; custom
+	// call or exec handlers may run commands in arbitrary ways.
+	if ce, ok := st.Cmd.(*syntax.CallExpr); ok && len(ce.Args) > 0 &&
+		r.execHandlerIsDefault && r.callHandler == nil {
+		bg.started = make(chan int, 1)
+		r2.bgStarted = bg.started
+	}
+	r.bgProcs = append(r.bgProcs, bg)
+	r.bgJobs.Go(func() {
+		r2.Run(bgCtx, &st2)
+		r2.reportBgStart(0) // in case we didn't get to start a program
+		r2.exitSubshell()
+		r2.releaseHolds(0)
+		if sig, ok := context.Cause(bgCtx).(killSignal); ok {
+			r2.exit = exitStatus{code: 128 + uint8(sig)} // like Bash
+		}
+		*bg.exit = r2.exit
+		close(bg.done)
+		// The jobs started within this one, including those of its
+		// subshells, follow its context; release it once they are done.
+		// As each of them waits in turn, this covers all descendants.
+		r2.bgJobs.Wait()
+		stopAfter()
+		cancel(nil)
+	})
+	if r.jc != nil {
+		bgp := &r.bgProcs[len(r.bgProcs)-1]
+		if id := r.bgProcID(bgp); !strings.HasPrefix(id, "g") {
+			r.notef("[%d] %s\n", bgp.num, id)
+		} else {
+			r.notef("[%d]\n", bgp.num)
+		}
+	}
 }
 
 // stmtHold is a file opened by a redirection, or a process substitution which
@@ -589,6 +609,9 @@ func (r *Runner) hold(closer io.Closer, file any) *stmtHold {
 // releaseHolds releases the holds recorded since there were n of them,
 // as their statement is done.
 func (r *Runner) releaseHolds(n int) {
+	if n == len(r.holds) {
+		return
+	}
 	for _, h := range r.holds[n:] {
 		h.release()
 	}
@@ -707,7 +730,7 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 		r.cmd(ctx, st.Cmd)
 		r.execHolds = nil
 		if _, ok := st.Cmd.(*syntax.CallExpr); ok {
-			r.pipeStatus = append(r.pipeStatus[:0:0], int(r.exit.code))
+			r.pipeStatus = append(r.pipeStatus[:0], int(r.exit.code))
 		}
 	}
 	if st.Negated {
@@ -768,94 +791,159 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 		return
 	}
 
-	tracingEnabled := r.opts[optXTrace]
-	trace := r.tracer()
-
 	switch cm.(type) {
 	case *syntax.CallExpr, *syntax.TestClause, *syntax.ArithmCmd, *syntax.DeclClause, *syntax.LetClause:
-		r.debugTrap(ctx, cm)
-		if r.stop(ctx) {
+		if r.debugTrap(ctx, cm) && r.stop(ctx) {
 			return
 		}
 	}
 
+	// The most common commands have functions of their own,
+	// whose stack frames are a lot smaller than that of all others.
 	switch cm := cm.(type) {
 	case *syntax.Block:
 		r.stmts(ctx, cm.Stmts)
+	case *syntax.CallExpr:
+		r.callExpr(ctx, cm)
+	case *syntax.ArithmCmd:
+		if cm.Unsigned { // mksh's ((# expr))
+			r.unsupported()
+			break
+		}
+		n, _ := r.arithm(cm.X)
+		r.exit.oneIf(n == 0)
+	case *syntax.TestClause:
+		if r.bashTest(ctx, cm.X, false) == "" && r.exit.ok() {
+			// to preserve exit status code 2 for regex errors, etc
+			r.exit.code = 1
+		}
+	case *syntax.IfClause:
+		r.ifClause(ctx, cm)
+	case *syntax.DeclClause:
+		if !r.quickLocal(ctx, cm) {
+			r.otherCmd(ctx, cm)
+		}
+	default:
+		r.otherCmd(ctx, cm)
+	}
+}
+
+// callExpr runs a simple command, or assignments without one.
+func (r *Runner) callExpr(ctx context.Context, cm *syntax.CallExpr) {
+	tracingEnabled := r.opts[optXTrace]
+	trace := r.tracer()
+
+	// Build new slices, to not modify the caller's AST
+	// nor the slices in the alias map.
+	args := cm.Args
+	for i := 0; i < len(args); {
+		if !r.opts[optExpandAliases] {
+			break
+		}
+		als, ok := r.alias[args[i].Lit()]
+		if !ok {
+			break
+		}
+		args = slices.Concat(args[:i], als.args, args[i+1:])
+		if !als.blank {
+			break
+		}
+		i += len(als.args)
+	}
+	r.lastExpandExit = exitStatus{}
+	fields := r.fields(args...)
+	if len(fields) == 0 {
+		for _, as := range cm.Assigns {
+			name := as.Name.Value
+			prev := r.lookupVar(name)
+			if !tracingEnabled {
+				done, err := r.assignInPlace(name, prev, as)
+				if err != nil {
+					r.exit.discard()
+					break
+				}
+				if done {
+					continue
+				}
+			}
+			name, vr, err := r.assignVal(name, prev, as, "")
+			if err == nil {
+				err = r.setVar(name, vr)
+			}
+			if err != nil {
+				// Like Bash, an assignment error such as writing to a
+				// read-only variable abandons the current commands.
+				r.exit.discard()
+				break
+			}
+
+			if !tracingEnabled {
+				continue
+			}
+
+			// Strangely enough, it seems like Bash prints original
+			// source for arrays, but the expanded value otherwise.
+			// We do the same for element assignments like `x[i]=y`,
+			// and unlike bash, we print the entire value in `x+=y`.
+			if as.Array != nil || as.Index != nil {
+				trace.expr(as)
+			} else if as.Value != nil {
+				trace.stringf("%s=%s", name, quoteBash(vr.String()))
+			}
+			trace.newLineFlush()
+		}
+		// If interpreting the last expansion like $(foo) failed,
+		// and the expansion and assignments otherwise succeeded,
+		// we need to surface that last exit code.
+		if r.exit.ok() {
+			r.exit = r.lastExpandExit
+		}
+		return
+	}
+
+	origEnv := r.writeEnv
+	if len(cm.Assigns) > 0 {
+		r.writeEnv = r.prefixAssigns(cm.Assigns)
+	}
+
+	trace.call(fields)
+	trace.newLineFlush()
+
+	r.call(ctx, cm.Args[0].Pos(), fields)
+	r.writeEnv = origEnv
+}
+
+func (r *Runner) ifClause(ctx context.Context, cm *syntax.IfClause) {
+	// Iterate over the elif and else clauses rather than recursing,
+	// as a long chain of them could otherwise overflow the stack.
+	for {
+		oldNoErrExit := r.noErrExit
+		r.noErrExit = true
+		r.stmts(ctx, cm.Cond)
+		r.noErrExit = oldNoErrExit
+
+		if r.exit.ok() {
+			r.stmts(ctx, cm.Then)
+			break
+		}
+		r.exit.clear()
+		if cm = cm.Else; cm == nil || r.stop(ctx) {
+			break
+		}
+	}
+}
+
+// otherCmd runs the commands which [Runner.cmd] doesn't on its own.
+func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
+	tracingEnabled := r.opts[optXTrace]
+	trace := r.tracer()
+
+	switch cm := cm.(type) {
 	case *syntax.Subshell:
 		r2 := r.subshell(false)
 		r2.stmts(ctx, cm.Stmts)
 		r2.exitSubshell()
 		r.exit = r2.exit
-	case *syntax.CallExpr:
-		// Build new slices, to not modify the caller's AST
-		// nor the slices in the alias map.
-		args := cm.Args
-		for i := 0; i < len(args); {
-			if !r.opts[optExpandAliases] {
-				break
-			}
-			als, ok := r.alias[args[i].Lit()]
-			if !ok {
-				break
-			}
-			args = slices.Concat(args[:i], als.args, args[i+1:])
-			if !als.blank {
-				break
-			}
-			i += len(als.args)
-		}
-		r.lastExpandExit = exitStatus{}
-		fields := r.fields(args...)
-		if len(fields) == 0 {
-			for _, as := range cm.Assigns {
-				name := as.Name.Value
-				prev := r.lookupVar(name)
-				name, vr, err := r.assignVal(name, prev, as, "")
-				if err == nil {
-					err = r.setVar(name, vr)
-				}
-				if err != nil {
-					// Like Bash, an assignment error such as writing to a
-					// read-only variable abandons the current commands.
-					r.exit.discard()
-					break
-				}
-
-				if !tracingEnabled {
-					continue
-				}
-
-				// Strangely enough, it seems like Bash prints original
-				// source for arrays, but the expanded value otherwise.
-				// We do the same for element assignments like `x[i]=y`,
-				// and unlike bash, we print the entire value in `x+=y`.
-				if as.Array != nil || as.Index != nil {
-					trace.expr(as)
-				} else if as.Value != nil {
-					trace.stringf("%s=%s", name, quoteBash(vr.String()))
-				}
-				trace.newLineFlush()
-			}
-			// If interpreting the last expansion like $(foo) failed,
-			// and the expansion and assignments otherwise succeeded,
-			// we need to surface that last exit code.
-			if r.exit.ok() {
-				r.exit = r.lastExpandExit
-			}
-			break
-		}
-
-		origEnv := r.writeEnv
-		if len(cm.Assigns) > 0 {
-			r.writeEnv = r.prefixAssigns(cm.Assigns)
-		}
-
-		trace.call(fields)
-		trace.newLineFlush()
-
-		r.call(ctx, cm.Args[0].Pos(), fields)
-		r.writeEnv = origEnv
 	case *syntax.BinaryCmd:
 		switch cm.Op {
 		case syntax.AndStmt, syntax.OrStmt:
@@ -927,24 +1015,6 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			}
 			if r2.exit.fatalExit {
 				r.exit.fatal(r2.exit.err) // surface fatal errors immediately
-			}
-		}
-	case *syntax.IfClause:
-		// Iterate over the elif and else clauses rather than recursing,
-		// as a long chain of them could otherwise overflow the stack.
-		for {
-			oldNoErrExit := r.noErrExit
-			r.noErrExit = true
-			r.stmts(ctx, cm.Cond)
-			r.noErrExit = oldNoErrExit
-
-			if r.exit.ok() {
-				r.stmts(ctx, cm.Then)
-				break
-			}
-			r.exit.clear()
-			if cm = cm.Else; cm == nil || r.stop(ctx) {
-				break
 			}
 		}
 	case *syntax.WhileClause:
@@ -1034,7 +1104,9 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			for _, field := range items {
 				var err error
 				if vr := r.lookupVar(name); vr.Kind != expand.NameRef {
-					err = r.setVar(name, expand.Variable{Set: true, Exported: vr.Exported, Kind: expand.String, Str: field})
+					if !r.setString(name, field) {
+						err = r.setVar(name, expand.Variable{Set: true, Exported: vr.Exported, Kind: expand.String, Str: field})
+					}
 				} else {
 					// Like Bash, a nameref refers to each word in turn.
 					err = r.setNameRef(name, vr, field, false)
@@ -1059,19 +1131,23 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			}
 		case *syntax.CStyleLoop:
 			if y.Init != nil {
-				r.arithm(y.Init)
+				if _, err := r.arithm(y.Init); err != nil {
+					break
+				}
 			}
 			for {
 				if y.Cond != nil {
-					if n, _ := r.arithm(y.Cond); n == 0 {
+					if n, err := r.arithm(y.Cond); n == 0 || err != nil {
 						break
 					}
 				}
-				if !r.exit.ok() || r.loopStmtsBroken(ctx, cm.Do) {
+				if r.stop(ctx) || r.loopStmtsBroken(ctx, cm.Do) {
 					break
 				}
 				if y.Post != nil {
-					r.arithm(y.Post)
+					if _, err := r.arithm(y.Post); err != nil {
+						break
+					}
 				}
 			}
 		}
@@ -1084,13 +1160,6 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 		}
 		r.setFunc(cm.Name.Value, cm.Body)
 		r.defFiles.Store(cm.Body, r.currentFile())
-	case *syntax.ArithmCmd:
-		if cm.Unsigned { // mksh's ((# expr))
-			r.unsupported()
-			break
-		}
-		n, _ := r.arithm(cm.X)
-		r.exit.oneIf(n == 0)
 	case *syntax.LetClause:
 		if tracingEnabled {
 			trace.string("let")
@@ -1135,11 +1204,6 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			default: // ";;" or the last item stop
 				return
 			}
-		}
-	case *syntax.TestClause:
-		if r.bashTest(ctx, cm.X, false) == "" && r.exit.ok() {
-			// to preserve exit status code 2 for regex errors, etc
-			r.exit.code = 1
 		}
 	case *syntax.DeclClause:
 		// Like Bash, the arguments are expanded and assigned outside of
@@ -1228,7 +1292,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 				}
 				continue
 			}
-			vr, inTemp := temp.own(name)
+			vr, inTemp := temp.held(name)
 			if !inTemp {
 				vr = r.lookupVar(name)
 			}
@@ -1309,6 +1373,11 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 					vr.Upper = mode[0] == '-'
 					vr.Lower = vr.Lower && !vr.Upper
 				}
+			}
+			if as.Naked && (vr.Kind == expand.KeepValue || vr.List != nil || vr.Map != nil) {
+				// The scope being declared in may now share an array
+				// with the one it was found in.
+				r.writeEnv.disown()
 			}
 			if err := r.setVarIn(name, vr, scope); err != nil {
 				r.varErr(fmt.Errorf("%s: %w", cm.Variant.Value, err))
@@ -1574,7 +1643,7 @@ func (r *Runner) letArgString(printer *syntax.Printer, expr syntax.ArithmExpr) s
 
 func (r *Runner) match(pat, name string) bool {
 	mode := pattern.EntireString | pattern.ExtendedOperators
-	if r.shopt("nocasematch") {
+	if r.opts[optNoCaseMatch] {
 		mode |= pattern.NoGlobCase
 	}
 	matcher, err := internal.ExtendedPatternMatcher(pat, mode)
@@ -1919,10 +1988,12 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		}
 	}
 	name := args[0]
-	if r.Funcs[name] != nil || r.isBuiltin(name) {
+	body := r.Funcs[name]
+	builtin := body == nil && r.isBuiltin(name)
+	if body != nil || builtin {
 		r.execHolds = nil // the files may be used after any program they start
 	}
-	if body := r.Funcs[name]; body != nil {
+	if body != nil {
 		r.reportBgStart(0) // not one external program
 		if !r.enterCall(name, &r.callDepth) {
 			return
@@ -1967,8 +2038,12 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 		r.exit.returning = false
 		return
 	}
-	if r.isBuiltin(name) {
+	if builtin {
 		r.reportBgStart(0) // not one external program
+		if code, ok := r.quickBuiltin(name, args[1:]); ok {
+			r.exit = exitStatus{code: code}
+			return
+		}
 		exiting := r.exit.exiting
 		exit := r.builtin(ctx, pos, name, args[1:])
 		if r.exit.exiting && !exiting {

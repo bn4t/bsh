@@ -15,7 +15,9 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/internal"
@@ -35,7 +37,8 @@ type overlayEnviron struct {
 	parent expand.Environ
 
 	// values maps normalized variable names, per [overlayEnviron.normalize].
-	values map[string]namedVariable
+	// The variables are modified in place, unless shared is set.
+	values map[string]*namedVariable
 
 	// shared is set when values is shared with the scope of a parent shell,
 	// so that it is copied before it is first modified; see [overlayEnviron.share].
@@ -47,7 +50,16 @@ type overlayEnviron struct {
 	sharedParent bool
 
 	kind scopeKind
+
+	// epoch identifies the arrays which only this scope refers to, being
+	// those with the same [namedVariable.epoch], or none if zero;
+	// see [overlayEnviron.own].
+	epoch uint64
 }
+
+// lastEpoch is the last value given to an [overlayEnviron.epoch], which are
+// never reused, so that copies of a variable don't match any other scope.
+var lastEpoch atomic.Uint64
 
 type scopeKind uint8
 
@@ -70,6 +82,70 @@ type namedVariable struct {
 	// PATH. See doc/plan-v4.md.
 	Name string
 	expand.Variable
+
+	// epoch is the [overlayEnviron.epoch] of the scope whose variable owns
+	// its List, Indexes, and Map, so that their elements can be set without
+	// copying them all first.
+	epoch uint64
+
+	// strBuf holds Str at its start when it was appended to, with spare
+	// capacity, so that a loop of x+=y takes linear rather than quadratic
+	// time. Bytes are only ever added past the end of Str, as any copy of the
+	// string shares them. Copies of a variable never share its strBuf.
+	strBuf []byte
+}
+
+// cloneValues copies the variables of a scope, which won't own their arrays.
+func cloneValues(values map[string]*namedVariable) map[string]*namedVariable {
+	if values == nil {
+		return nil
+	}
+	m := make(map[string]*namedVariable, len(values))
+	vars := make([]namedVariable, 0, len(values)) // a single allocation
+	for name, vr := range values {
+		vars = append(vars, namedVariable{Name: vr.Name, Variable: vr.Variable})
+		m[name] = &vars[len(vars)-1]
+	}
+	return m
+}
+
+// disown records that the arrays held by this scope and those enclosing it
+// may have other users, such as a subshell, so that they are copied before
+// they are next modified.
+func (o *overlayEnviron) disown() {
+	for o != nil {
+		o.epoch = 0
+		o, _ = o.parent.(*overlayEnviron)
+	}
+}
+
+// own ensures that only vr, a variable of this scope, refers to its array.
+func (o *overlayEnviron) own(vr *namedVariable) {
+	if o.epoch == 0 {
+		o.epoch = lastEpoch.Add(1)
+	}
+	if vr.epoch != o.epoch {
+		vr.List, vr.Indexes = slices.Clone(vr.List), slices.Clone(vr.Indexes)
+		vr.Map = maps.Clone(vr.Map)
+		vr.epoch = o.epoch
+	}
+}
+
+// modifiable returns the variable which assigning to name modifies, along
+// with its scope, or nil when it doesn't exist or when assigning to it takes
+// more than storing the value, as is the case with some attributes.
+func (o *overlayEnviron) modifiable(name string) (*overlayEnviron, *namedVariable) {
+	scope := o.owner(name)
+	normalized := o.normalize(name)
+	vr := scope.values[normalized]
+	if vr == nil || vr.ReadOnly || vr.Integer || vr.Lower || vr.Upper {
+		return nil, nil
+	}
+	if scope.shared {
+		scope.unshare()
+		vr = scope.values[normalized]
+	}
+	return scope, vr
 }
 
 func (o *overlayEnviron) normalize(name string) string {
@@ -83,19 +159,20 @@ func (o *overlayEnviron) normalize(name string) string {
 // alongside the parent shell, including the variables in [Runner.Env] into
 // the root scope. Other subshells use [overlayEnviron.share] instead.
 func (o *overlayEnviron) clone() *overlayEnviron {
-	c := &overlayEnviron{kind: o.kind, values: maps.Clone(o.values)}
+	o.epoch = 0
+	c := &overlayEnviron{kind: o.kind, values: cloneValues(o.values)}
 	switch parent := o.parent.(type) {
 	case *overlayEnviron:
 		c.parent = parent.clone()
 	case nil:
 	default:
 		if c.values == nil {
-			c.values = make(map[string]namedVariable)
+			c.values = make(map[string]*namedVariable)
 		}
 		for name, vr := range parent.Each {
 			normalized := o.normalize(name)
 			if _, ok := o.values[normalized]; !ok {
-				c.values[normalized] = namedVariable{name, vr}
+				c.values[normalized] = &namedVariable{Name: name, Variable: vr}
 			}
 		}
 	}
@@ -105,6 +182,7 @@ func (o *overlayEnviron) clone() *overlayEnviron {
 // share returns a copy of this scope which shares its values and its parent
 // scopes, so that a subshell copies each of them only when modifying it.
 func (o *overlayEnviron) share() *overlayEnviron {
+	o.disown()
 	return &overlayEnviron{
 		parent:       o.parent,
 		values:       o.values,
@@ -128,30 +206,48 @@ func (o *overlayEnviron) up() *overlayEnviron {
 // unshare copies values if they are shared with a parent shell.
 func (o *overlayEnviron) unshare() {
 	if o.shared {
-		o.values = maps.Clone(o.values)
+		o.values = cloneValues(o.values)
 		o.shared = false
 	}
 }
 
 func (o *overlayEnviron) Get(name string) expand.Variable {
-	normalized := o.normalize(name)
-	if vr, ok := o.values[normalized]; ok {
+	vr, env := o.find(name)
+	if vr != nil {
 		return vr.Variable
 	}
-	if o.parent != nil {
-		return o.parent.Get(name)
+	if env != nil {
+		return env.Get(name)
 	}
 	return expand.Variable{}
 }
 
-// own returns the variable held by this scope, if any.
+// find returns the variable which name refers to in any of the scopes, or
+// else the environment beyond them. Either may be nil.
+func (o *overlayEnviron) find(name string) (*namedVariable, expand.Environ) {
+	normalized := o.normalize(name)
+	for {
+		if vr := o.values[normalized]; vr != nil {
+			return vr, nil
+		}
+		parent, ok := o.parent.(*overlayEnviron)
+		if !ok {
+			return nil, o.parent
+		}
+		o = parent
+	}
+}
+
+// held returns the variable held by this scope, if any.
 // A nil scope holds no variables.
-func (o *overlayEnviron) own(name string) (expand.Variable, bool) {
+func (o *overlayEnviron) held(name string) (expand.Variable, bool) {
 	if o == nil {
 		return expand.Variable{}, false
 	}
-	vr, ok := o.values[o.normalize(name)]
-	return vr.Variable, ok
+	if vr := o.values[o.normalize(name)]; vr != nil {
+		return vr.Variable, true
+	}
+	return expand.Variable{}, false
 }
 
 // owner returns the scope which a plain assignment or unset of name applies
@@ -225,9 +321,12 @@ func (o *overlayEnviron) setGlobal(name string, vr expand.Variable) error {
 // outer variable of the same name.
 func (o *overlayEnviron) set(name string, vr expand.Variable) error {
 	normalized := o.normalize(name)
-	prev, inScope := o.values[normalized]
-	if !inScope && o.parent != nil {
-		prev.Variable = o.parent.Get(name)
+	held := o.values[normalized]
+	var prev expand.Variable
+	if held != nil {
+		prev = held.Variable
+	} else if o.parent != nil {
+		prev = o.parent.Get(name)
 	}
 	if vr.Kind == expand.KeepValue {
 		vr.Set = prev.Set
@@ -239,12 +338,16 @@ func (o *overlayEnviron) set(name string, vr expand.Variable) error {
 	} else if prev.ReadOnly {
 		return fmt.Errorf("%s: %w", name, errReadOnly)
 	}
+	vr.Local = prev.Local || vr.Local
+	if held != nil && !o.shared {
+		*held = namedVariable{Name: name, Variable: vr}
+		return nil
+	}
 	o.unshare()
 	if o.values == nil {
-		o.values = make(map[string]namedVariable)
+		o.values = make(map[string]*namedVariable)
 	}
-	vr.Local = prev.Local || vr.Local
-	o.values[normalized] = namedVariable{name, vr}
+	o.values[normalized] = &namedVariable{Name: name, Variable: vr}
 	return nil
 }
 
@@ -324,6 +427,21 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 	if name == "" {
 		return expand.Variable{}
 	}
+	if plainName(name) {
+		return r.writeEnv.Get(name)
+	}
+	return r.lookupSpecialVar(name)
+}
+
+// plainName reports whether a variable's name is not one of those which the
+// shell gives a meaning to, judging by its first letter alone.
+func plainName(name string) bool {
+	return name != "" && (name[0] >= 'a' && name[0] <= 'z' || name[0] == '_')
+}
+
+// lookupSpecialVar implements [Runner.lookupVar] for names which may be of
+// variables that the shell computes.
+func (r *Runner) lookupSpecialVar(name string) expand.Variable {
 	var vr expand.Variable
 	switch name {
 	case "#":
@@ -573,6 +691,9 @@ func (r *Runner) setElemString(name, sub, value string) error {
 		}
 		as.Index = expr
 	}
+	if done, err := r.assignInPlace(name, prev, as); done {
+		return err
+	}
 	name, vr, err := r.assignVal(name, prev, as, "")
 	if err != nil {
 		return err
@@ -781,6 +902,272 @@ func (r *Runner) unsetElem(name, sub string) error {
 		return r.failVar("unset: %s: not an array variable", name)
 	}
 	return nil
+}
+
+// setElem sets an element of an existing array without copying the others,
+// at key for an associative array and at index otherwise. It reports false,
+// changing nothing, when the variable must be set via [Runner.setVar].
+func (r *Runner) setElem(name string, assoc bool, index int, key, val string) bool {
+	if r.opts[optAllExport] {
+		return false
+	}
+	scope, vr := r.writeEnv.modifiable(name)
+	switch {
+	case vr == nil || len(vr.List) >= internal.MaxExpandFields || len(vr.Map) >= internal.MaxExpandFields:
+		return false
+	case assoc && vr.Kind == expand.Associative:
+		scope.own(vr)
+		if vr.Map == nil {
+			vr.Map = make(map[string]string)
+		}
+		vr.Map[key] = val
+	case !assoc && vr.Kind == expand.Indexed:
+		scope.own(vr)
+		vr.List, vr.Indexes = internal.SetIndexedElem(vr.List, vr.Indexes, index, val)
+	default:
+		return false
+	}
+	vr.Set = true
+	return true
+}
+
+// appendElems is like [Runner.setElem], but adding to the end of an indexed
+// array.
+func (r *Runner) appendElems(name string, vals []string) bool {
+	if r.opts[optAllExport] {
+		return false
+	}
+	scope, vr := r.writeEnv.modifiable(name)
+	if vr == nil || vr.Kind != expand.Indexed || len(vr.List)+len(vals) > internal.MaxExpandFields {
+		return false
+	}
+	scope.own(vr)
+	if vr.Indexes != nil {
+		index := internal.IndexedMax(vr.List, vr.Indexes) + 1
+		for i := range vals {
+			vr.Indexes = append(vr.Indexes, index+i)
+		}
+	}
+	vr.List = append(vr.List, vals...)
+	if vr.List == nil {
+		vr.List = []string{} // set, but without elements
+	}
+	vr.Set = true
+	return true
+}
+
+// setString sets an existing string variable without any special meaning.
+// It reports false, changing nothing, when it must be set via
+// [Runner.setVar].
+func (r *Runner) setString(name, val string) bool {
+	if r.opts[optAllExport] || !plainName(name) && dynamicVar(name) {
+		return false
+	}
+	_, vr := r.writeEnv.modifiable(name)
+	if vr == nil || vr.Kind != expand.String {
+		return false
+	}
+	vr.Str, vr.Set, vr.strBuf = val, true, nil
+	return true
+}
+
+// dynamicVar reports whether getting or setting a variable takes more than
+// loading or storing its value.
+func dynamicVar(name string) bool {
+	return name == "IFS" || slices.Contains(dynamicVars, name)
+}
+
+// intVar returns the value of a variable which is set to a number.
+func (r *Runner) intVar(name string) (int64, bool) {
+	if plainName(name) {
+		vr, env := r.writeEnv.find(name)
+		if vr != nil {
+			if vr.Kind != expand.String || !vr.Set {
+				return 0, false
+			}
+			return expand.ParseArithmNum(vr.Str)
+		}
+		if env == nil {
+			return 0, false
+		}
+	} else if name == "LINENO" {
+		return 0, false // depends on the expression's position
+	}
+	vr := r.lookupVar(name)
+	if vr.Kind != expand.String || !vr.Set {
+		return 0, false
+	}
+	return expand.ParseArithmNum(vr.Str)
+}
+
+// minStrBuf is how long a string is before [Runner.appendString] keeps spare
+// capacity for it.
+const minStrBuf = 128
+
+// appendString is like [Runner.setElem], but adding to the end of a string.
+func (r *Runner) appendString(name, val string) bool {
+	if r.opts[optAllExport] {
+		return false
+	}
+	_, vr := r.writeEnv.modifiable(name)
+	if vr == nil || vr.Kind != expand.String || !vr.Set {
+		return false
+	}
+	switch name {
+	case "SECONDS", "RANDOM":
+		return false // see [Runner.setVarIn]
+	}
+	size := len(vr.Str) + len(val)
+	if size < minStrBuf || size > internal.MaxExpandSize {
+		return false
+	}
+	if vr.strBuf == nil {
+		vr.strBuf = append(make([]byte, 0, 2*size), vr.Str...)
+	}
+	vr.strBuf = append(vr.strBuf, val...)
+	vr.Str = unsafe.String(unsafe.SliceData(vr.strBuf), len(vr.strBuf))
+	return true
+}
+
+// assignInPlace runs an assignment like x+=y, x[i]=y or x+=(y) if it can be
+// done by modifying the variable, which takes time in proportion to what is
+// added rather than to the entire value. It reports false, having done
+// nothing, when [Runner.assignVal] and [Runner.setVar] must be used instead.
+// They define how an assignment behaves; keep the two in sync.
+//
+// A plain x=y is covered too, as most assignments are.
+func (r *Runner) assignInPlace(name string, prev expand.Variable, as *syntax.Assign) (bool, error) {
+	if prev.Kind == expand.NameRef {
+		if prev.Str == "" {
+			return false, nil
+		}
+		name, prev = prev.Resolve(r.writeEnv)
+	}
+	if prev.ReadOnly || prev.Integer || prev.Lower || prev.Upper || r.opts[optAllExport] {
+		return false, nil
+	}
+	exiting := r.exit.exiting
+	abandoned := func() bool { return r.exit.exiting && !exiting }
+	switch {
+	case as.Array != nil:
+		if !as.Append || prev.Kind != expand.Indexed {
+			return false, nil
+		}
+		for _, elem := range as.Array.Elems {
+			if elem.Index != nil {
+				return false, nil
+			}
+		}
+		var vals []string
+		for _, elem := range as.Array.Elems {
+			vals = append(vals, r.fields(elem.Value)...)
+			if abandoned() {
+				return true, errAbandoned
+			}
+			if len(vals) > internal.MaxExpandFields {
+				break
+			}
+		}
+		if !r.appendElems(name, vals) {
+			prev.List, prev.Indexes = indexedElems(prev)
+			for _, val := range vals {
+				prev.List, prev.Indexes = internal.SetIndexedElem(prev.List, prev.Indexes,
+					internal.IndexedMax(prev.List, prev.Indexes)+1, val)
+			}
+			prev.Set = true
+			return true, r.setVar(name, prev)
+		}
+		return true, nil
+
+	case prev.Kind == expand.Associative, prev.Kind == expand.Indexed:
+		str := ""
+		if as.Value != nil {
+			if str = r.assignWord(as.Value); abandoned() {
+				return true, errAbandoned
+			}
+		}
+		assoc := prev.Kind == expand.Associative
+		index, key, old := 0, "0", ""
+		if assoc {
+			if as.Index != nil {
+				if key = r.assocKey(as.Index); abandoned() {
+					return true, errAbandoned
+				}
+			}
+			old = prev.Map[key]
+		} else {
+			if as.Index != nil {
+				i, err := r.subscript(as.Index)
+				if err != nil {
+					return true, err
+				}
+				var ok bool
+				if index, ok = internal.IndexedAbs(prev.List, prev.Indexes, i); !ok {
+					return true, r.failVar("%s[%s]: bad array subscript", name, r.assocKey(as.Index))
+				}
+			}
+			old, _ = internal.IndexedElem(prev.List, prev.Indexes, index)
+		}
+		if as.Append {
+			str = old + str
+		}
+		if len(str) > internal.MaxExpandSize {
+			r.expandErr(internal.Fatalf("%s: value would exceed %d bytes", name, internal.MaxExpandSize))
+			return true, errAbandoned
+		}
+		if r.setElem(name, assoc, index, key, str) {
+			return true, nil
+		}
+		// Such as when there are too many elements.
+		if assoc {
+			prev.Map = maps.Clone(prev.Map)
+			if prev.Map == nil {
+				prev.Map = make(map[string]string)
+			}
+			prev.Map[key] = str
+		} else {
+			prev.List, prev.Indexes = indexedElems(prev)
+			prev.List, prev.Indexes = internal.SetIndexedElem(prev.List, prev.Indexes, index, str)
+		}
+		prev.Set = true
+		return true, r.setVar(name, prev)
+
+	case prev.Kind == expand.String && !as.Append && as.Index == nil:
+		str := ""
+		if as.Value != nil {
+			if str = r.assignWord(as.Value); abandoned() {
+				return true, errAbandoned
+			}
+		}
+		if len(str) <= internal.MaxExpandSize && r.setString(name, str) {
+			return true, nil
+		}
+		if len(str) > internal.MaxExpandSize {
+			r.expandErr(internal.Fatalf("%s: value would exceed %d bytes", name, internal.MaxExpandSize))
+			return true, errAbandoned
+		}
+		prev.Str, prev.Set = str, true
+		return true, r.setVar(name, prev)
+
+	case prev.Kind == expand.String && as.Append && as.Index == nil && len(prev.Str) >= minStrBuf:
+		str := ""
+		if as.Value != nil {
+			if str = r.assignWord(as.Value); abandoned() {
+				return true, errAbandoned
+			}
+		}
+		if r.appendString(name, str) {
+			return true, nil
+		}
+		if len(prev.Str)+len(str) > internal.MaxExpandSize {
+			r.expandErr(internal.Fatalf("%s: value would exceed %d bytes", name, internal.MaxExpandSize))
+			return true, errAbandoned
+		}
+		prev.Str += str
+		prev.Set = true
+		return true, r.setVar(name, prev)
+	}
+	return false, nil
 }
 
 func (r *Runner) setFunc(name string, body *syntax.Stmt) {

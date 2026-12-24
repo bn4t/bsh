@@ -132,7 +132,10 @@ func (u UnexpectedProcessError) Error() string {
 type expander struct {
 	Config
 
-	ifs string
+	// ifsVal is the value of IFS once ifsSet, as most expansions don't use
+	// it; see [expander.ifs].
+	ifsVal string
+	ifsSet bool
 
 	bufferAlloc strings.Builder
 	fieldAlloc  [4]fieldPart
@@ -153,6 +156,10 @@ type expander struct {
 	// fields counts the fields produced so far, including glob matches,
 	// which may not exceed [internal.MaxExpandFields].
 	fields int
+
+	// size is the length of the fields produced so far,
+	// which may not exceed [internal.MaxExpandSize].
+	size int
 
 	// substFailed records a failed write by [nestingWriter],
 	// in case [Config.CmdSubst] ignores the error.
@@ -221,7 +228,6 @@ func newExpander(cfg *Config) *expander {
 	if e.Env == nil {
 		e.Env = FuncEnviron(func(string) string { return "" })
 	}
-	e.updateIFS()
 	return e
 }
 
@@ -254,15 +260,21 @@ func (e *expander) readDir2(path string) ([]fs.DirEntry, error) {
 	return entries, nil
 }
 
-func (e *expander) updateIFS() {
-	e.ifs = " \t\n"
-	if vr := e.Env.Get("IFS"); vr.IsSet() {
-		e.ifs = vr.String()
+const defaultIFS = " \t\n"
+
+// ifs returns the characters which separate fields.
+func (e *expander) ifs() string {
+	if !e.ifsSet {
+		e.ifsVal, e.ifsSet = defaultIFS, true
+		if vr := e.Env.Get("IFS"); vr.IsSet() {
+			e.ifsVal = vr.String()
+		}
 	}
+	return e.ifsVal
 }
 
 func (e *expander) ifsRune(r rune) bool {
-	return strings.ContainsRune(e.ifs, r)
+	return strings.ContainsRune(e.ifs(), r)
 }
 
 // ifsWhitespace reports whether r is a space, tab, or newline present in IFS.
@@ -272,10 +284,10 @@ func (e *expander) ifsWhitespace(r rune) bool {
 
 func (e *expander) ifsJoin(strs []string) (string, error) {
 	sep := ""
-	if e.ifs != "" {
+	if ifs := e.ifs(); ifs != "" {
 		// The separator is the first character of IFS, not the first byte.
-		_, size := utf8.DecodeRuneInString(e.ifs)
-		sep = e.ifs[:size]
+		_, size := utf8.DecodeRuneInString(ifs)
+		sep = ifs[:size]
 	}
 	return joinLimited(strs, sep)
 }
@@ -302,7 +314,7 @@ func (e *expander) envSet(name, value string) error {
 	}
 	if name == "IFS" {
 		// Assignments like ${IFS=:} affect the rest of the expansion.
-		e.updateIFS()
+		e.ifsSet = false
 	}
 	return nil
 }
@@ -331,6 +343,9 @@ func AssignValue(cfg *Config, word *syntax.Word) (string, error) {
 	}
 	e := newExpander(cfg)
 	defer e.release()
+	if str, ok, err := e.simpleWord(word); ok {
+		return str, err
+	}
 	field, err := e.wordField(word.Parts, quoteNone, true)
 	if err != nil {
 		return "", err
@@ -341,6 +356,9 @@ func AssignValue(cfg *Config, word *syntax.Word) (string, error) {
 func (e *expander) literal(word *syntax.Word) (string, error) {
 	if word == nil {
 		return "", nil
+	}
+	if str, ok, err := e.simpleWord(word); ok {
+		return str, err
 	}
 	field, err := e.wordField(word.Parts, quoteNone, false)
 	if err != nil {
@@ -568,6 +586,19 @@ func formatInto(sb *strings.Builder, format string, args []string, ansiC bool) (
 				args = args[1:]
 				return arg
 			}
+			if len(fmts) == 1 && (c == 's' || c == 'd') { // a plain %s or %d
+				if arg := nextArg(); c == 's' {
+					sb.WriteString(arg)
+				} else {
+					var buf [20]byte
+					sb.Write(strconv.AppendInt(buf[:0], parsePrintfInt(arg), 10))
+				}
+				if sb.Len() > internal.MaxExpandSize {
+					return 0, false, errTooLarge
+				}
+				fmts = fmts[:0]
+				continue
+			}
 			switch c {
 			case '%':
 				sb.WriteByte('%')
@@ -666,7 +697,7 @@ func formatInto(sb *strings.Builder, format string, args []string, ansiC bool) (
 		case args != nil && c == '%':
 			// if args == nil, we are not doing format
 			// arguments
-			fmts = []byte{c}
+			fmts = append(fmts[:0], c)
 		default:
 			sb.WriteByte(c)
 		}
@@ -721,12 +752,38 @@ func (e *expander) escapedGlobField(parts []fieldPart) (escaped string, glob boo
 
 // Fields is a pre-iterators API which now wraps [FieldsSeq].
 func Fields(cfg *Config, words ...*syntax.Word) ([]string, error) {
-	var fields []string
-	for s, err := range FieldsSeq(cfg, words...) {
+	if len(words) == 0 {
+		return nil, nil
+	}
+	e := newExpander(cfg)
+	defer e.release()
+	fields := make([]string, 0, len(words))
+	for i, word := range words {
+		var ok bool
+		var err error
+		if fields, ok, err = e.simpleFields(fields, word); ok {
+			if err != nil {
+				return nil, err
+			}
+			if e.size > internal.MaxExpandSize {
+				return nil, errTooLarge
+			}
+			if e.fields > internal.MaxExpandFields {
+				return nil, errTooManyFields
+			}
+			continue
+		}
+		e.fieldsSeq(words[i:i+1], func(s string, err2 error) bool {
+			err = err2
+			fields = append(fields, s)
+			return true
+		})
 		if err != nil {
 			return nil, err
 		}
-		fields = append(fields, s)
+	}
+	if len(fields) == 0 {
+		return nil, nil
 	}
 	return fields, nil
 }
@@ -745,13 +802,11 @@ func FieldsSeq(cfg *Config, words ...*syntax.Word) iter.Seq2[string, error] {
 // fieldsSeq implements [FieldsSeq]. It is a separate method as a defer
 // alongside range-over-func loops would move more variables to the heap.
 func (e *expander) fieldsSeq(words []*syntax.Word, yield func(string, error) bool) {
-	dir := e.envGet("PWD")
 	// yieldField yields a field, failing once the fields would exceed
 	// [internal.MaxExpandSize] in total, as an expansion like {1..1000}$x
 	// can repeat a large value many times.
-	size := 0
 	yieldField := func(s string, err error) bool {
-		if size += len(s); err == nil && size > internal.MaxExpandSize {
+		if e.size += len(s); err == nil && e.size > internal.MaxExpandSize {
 			err = errTooLarge
 		}
 		if err != nil {
@@ -771,7 +826,7 @@ func (e *expander) fieldsSeq(words []*syntax.Word, yield func(string, error) boo
 			if doGlob && (e.ReadDir2 != nil || e.ReadDir != nil) {
 				// Note that globbing requires keeping a slice state, so it doesn't
 				// really benefit from using an iterator.
-				matches, err := e.glob(dir, path)
+				matches, err := e.glob(e.envGet("PWD"), path)
 				if err != nil {
 					// We avoid [errors.As] as it allocates,
 					// and we know that [expander.glob] returns [pattern.Regexp] errors without wrapping.
@@ -1498,6 +1553,23 @@ func (e *expander) expandUser(field string, moreFields, assign bool) (prefix, re
 // or returns nil if it cannot. An anchor of '#' or '%' anchors the
 // pattern at the start or end of the string.
 func compilePattern(pat string, anchor byte, extGlob bool) *regexp.Regexp {
+	if len(pat) > internal.MaxCacheKey {
+		return compilePatternUncached(pat, anchor, extGlob)
+	}
+	return patterns.Get(patternKey{pat, anchor, extGlob}, func() *regexp.Regexp {
+		return compilePatternUncached(pat, anchor, extGlob)
+	})
+}
+
+type patternKey struct {
+	pat     string
+	anchor  byte
+	extGlob bool
+}
+
+var patterns internal.Cache[patternKey, *regexp.Regexp]
+
+func compilePatternUncached(pat string, anchor byte, extGlob bool) *regexp.Regexp {
 	var mode pattern.Mode
 	if extGlob {
 		mode |= pattern.ExtendedOperators
@@ -1770,6 +1842,12 @@ func (e *expander) globDir(ps internal.Paths, base, dir string, matcher func(str
 func ReadFields(cfg *Config, s string, n int, raw bool) []string {
 	e := newExpander(cfg)
 	defer e.release()
+
+	if raw || strings.IndexByte(s, '\\') < 0 {
+		if fields, ok := splitPlain(s, e.ifs(), n); ok {
+			return fields
+		}
+	}
 
 	// Decode the line, where a backslash escapes the next character unless raw.
 	type char struct {
