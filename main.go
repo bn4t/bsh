@@ -1,5 +1,5 @@
 // Command bsh is Ben's shell: a bash-compatible interactive shell with
-// SQLite-backed, searchable history.
+// a searchable history.
 package main
 
 import (

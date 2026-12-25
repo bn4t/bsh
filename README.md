@@ -1,6 +1,6 @@
 # bsh — Ben's shell
 
-A bash-compatible interactive shell written in Go, with SQLite-backed,
+A bash-compatible interactive shell written in Go, with a
 searchable history.
 
 - **Bash compatible**: bsh has its own bash parser and interpreter in
@@ -10,7 +10,7 @@ searchable history.
 - **Job control**: `Ctrl‑Z`, `fg`, `bg`, `jobs`, `kill %n`, `wait`, with process
   groups and terminal hand-over like bash, so `vim`, `less` and friends
   suspend and resume properly.
-- **SQLite history**: every command is stored with its directory, exit
+- **Searchable history**: every command is stored with its directory, exit
   status, duration, session and timestamp, and can be searched by any of them.
 - **Line editor** written from scratch (raw mode, key decoding, rendering in
   `internal/term` and `internal/editor`): syntax highlighting, fish-style
@@ -18,8 +18,10 @@ searchable history.
   history search panel, undo, and bash's history expansion (`!!`, `!$`, `^a^b`).
 - **Terminal integration**: prompt marks (OSC 133) for jumping between
   commands, the working directory (OSC 7) for new tabs, and the window title.
-- **Few dependencies**: SQLite ([modernc.org/sqlite](https://modernc.org/sqlite),
-  pure Go) and `golang.org/x/sys`. No cgo.
+- **No dependencies** other than Go's standard library, even for tests. No cgo.
+- **Fast**: loops and functions which run often are compiled to closures, with
+  the interpreter as the fallback for anything unusual
+  (`internal/sh/interp/compile.go`).
 
 ## Install
 
@@ -104,8 +106,8 @@ to keep bsh from setting the window title.
 
 ## History
 
-The database lives at `$BSH_HISTFILE`, else `$XDG_DATA_HOME/bsh/history.db`,
-else `~/.local/share/bsh/history.db`. Lines starting with a space aren't
+The history lives at `$BSH_HISTFILE`, else `$XDG_DATA_HOME/bsh/history.log`,
+else `~/.local/share/bsh/history.log`. Lines starting with a space aren't
 recorded, and neither are immediate repeats (set `BSH_HISTORY_DEDUPE=0` to keep them).
 
 ```
@@ -116,7 +118,7 @@ history delete ID...            delete entries
 history forget                  delete every copy of the last command
 history import [FILE...]        import ~/.bash_history and ~/.zsh_history (default)
 history stats                   totals and most-used programs
-history path                    where the database is
+history path                    where the history is
 ```
 
 bash's `fc` works on the same numbers: `fc -l [first [last]]` lists,
@@ -124,8 +126,17 @@ bash's `fc` works on the same numbers: `fc -l [first [last]]` lists,
 edits commands in `$FCEDIT` or `$EDITOR` before running them.
 
 The builtin also works from other shells, e.g. `bsh -c 'history search docker'`
-(non-interactive shells query history but never record it). It's plain SQLite,
-so `sqlite3 "$(bsh -c 'history path')"` works too.
+(non-interactive shells query history but never record it).
+
+The history is a small database made for just this: a log which all shells
+append to, with a checksum for each entry so that a crash loses at most the
+last one, and a table of the distinct commands in memory which answers
+searches without an index. `internal/history/log.go` describes the format.
+Deleting entries rewrites the file, so nothing is left of them.
+
+Older versions of bsh used SQLite. Entries of a `history.db` next to the
+history are imported when bsh starts. The database itself stays as it is, so
+commands deleted from the history are still in there until you delete it.
 
 ## Bash compatibility
 
@@ -170,7 +181,7 @@ internal/sh/               bsh's own parser and interpreter (fork of mvdan.cc/sh
 internal/shell/            interpreter wiring, prompt, highlighting, completion, builtins
 internal/editor/           line editor, search panel, completion menu
 internal/term/             raw mode, key decoding, display width, styles
-internal/history/          SQLite store, search, suggestions, bash/zsh import
+internal/history/          log database, search, suggestions, bash/zsh/SQLite import
 ```
 
 ## Known limitations

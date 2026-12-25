@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 	"github.com/bn4t/bsh/internal/sh/syntax"
-	"github.com/go-quicktest/qt"
 )
 
 func lit(s string) *syntax.Lit                { return &syntax.Lit{Value: s} }

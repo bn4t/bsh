@@ -10,8 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 	"github.com/bn4t/bsh/internal/sh/pattern"
-	"github.com/go-quicktest/qt"
 )
 
 var regexpTests = []struct {

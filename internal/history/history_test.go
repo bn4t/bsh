@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -141,15 +142,26 @@ func TestImport(t *testing.T) {
 	}
 }
 
-func BenchmarkSuggest(b *testing.B) {
+// fill adds 200,000 entries with the given number of distinct commands.
+func fill(t testing.TB, s *Store, distinct int) {
+	t.Helper()
+	entries := make([]Entry, 200_000)
+	for i := range entries {
+		entries[i] = Entry{
+			Command:   fmt.Sprintf("git commit -m 'change %d'", i%distinct),
+			Cwd:       fmt.Sprintf("/dir/%d", i%50),
+			StartedAt: time.UnixMilli(int64(i)),
+		}
+	}
+	if err := s.addAll(entries); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func BenchmarkQuery(b *testing.B) {
 	s := openTemp(b)
 	ctx := context.Background()
-	tx, _ := s.db.Begin()
-	for i := range 200_000 {
-		tx.Exec(`INSERT INTO history (command, cwd, started_at) VALUES (?, ?, ?)`,
-			fmt.Sprintf("git commit -m 'change %d'", i), fmt.Sprintf("/dir/%d", i%50), i)
-	}
-	tx.Commit()
+	fill(b, s, 200_000)
 	b.Run("suggest", func(b *testing.B) {
 		for b.Loop() {
 			s.Suggest(ctx, "git commit -m 'change 1234", "/dir/3")
@@ -160,33 +172,26 @@ func BenchmarkSuggest(b *testing.B) {
 			s.Suggest(ctx, "g", "/dir/3")
 		}
 	})
-	s.EnableIndex()
-	for !s.ix.ready.Load() {
-		time.Sleep(time.Millisecond)
-	}
-	b.Run("indexed-suggest", func(b *testing.B) {
-		for b.Loop() {
-			s.Suggest(ctx, "git commit -m 'change 1234", "/dir/3")
-		}
-	})
-	b.Run("indexed-suggest-short-prefix", func(b *testing.B) {
-		for b.Loop() {
-			s.Suggest(ctx, "g", "/dir/3")
-		}
-	})
-	b.Run("indexed-suggest-miss", func(b *testing.B) {
+	b.Run("suggest-miss", func(b *testing.B) {
 		for b.Loop() {
 			s.Suggest(ctx, "zzz", "/dir/3")
 		}
 	})
-	b.Run("search", func(b *testing.B) {
+	for _, text := range []string{"change 99", "change", "Change 199999", "nowhere"} {
+		b.Run("search/"+strings.ReplaceAll(text, " ", "-"), func(b *testing.B) {
+			for b.Loop() {
+				s.Search(ctx, Query{Text: text, Dedupe: true, Limit: 50})
+			}
+		})
+	}
+	b.Run("add", func(b *testing.B) {
 		for b.Loop() {
-			s.Search(ctx, Query{Text: "change 99", Dedupe: true, Limit: 50})
+			s.Add(ctx, Entry{Command: "git status", Cwd: "/dir/3"})
 		}
 	})
 }
 
-func TestIndex(t *testing.T) {
+func TestSuggestAcrossSessions(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "h.db")
 	s, err := Open(path)
 	if err != nil {
@@ -203,9 +208,7 @@ func TestIndex(t *testing.T) {
 	add("git status", "/a", 0)
 	add("git stash", "/b", 0)
 	add("git stash pop", "/b", 1)
-	s.EnableIndex()
-	waitReady(t, s)
-	// The index must agree with the database queries it replaces.
+	s.Preload()
 	add("git switch main", "/c", 0) // added after loading
 	for _, tc := range []struct{ prefix, cwd, want string }{
 		{"git s", "/a", "git status"},      // ran here
@@ -232,43 +235,29 @@ func TestIndex(t *testing.T) {
 	}
 	defer other.Close()
 	other.Add(ctx, Entry{Command: "git stage -p", Cwd: "/a"})
-	s.Refresh(ctx)
+	s.Refresh()
 	if got, _ := s.Suggest(ctx, "git stag", "/a"); got != "git stage -p" {
 		t.Errorf("after Refresh: %q", got)
 	}
 
 	// Deleted commands stop being suggested.
 	s.DeleteCommand(ctx, "git stage -p")
-	waitReady(t, s)
 	if got, _ := s.Suggest(ctx, "git stag", "/a"); got != "" {
 		t.Errorf("after delete: %q", got)
 	}
 }
 
-func waitReady(t *testing.T, s *Store) {
-	t.Helper()
-	for range 500 {
-		if s.ix.ready.Load() {
-			return
-		}
-		time.Sleep(2 * time.Millisecond)
-	}
-	t.Fatal("index never loaded")
-}
-
-func BenchmarkIndexLoad(b *testing.B) {
+func BenchmarkLoad(b *testing.B) {
 	s := openTemp(b)
-	tx, _ := s.db.Begin()
-	for i := range 200_000 {
-		tx.Exec(`INSERT INTO history (command, cwd, started_at) VALUES (?, ?, ?)`,
-			fmt.Sprintf("git commit -m 'change %d'", i%50_000), fmt.Sprintf("/dir/%d", i%50), i)
-	}
-	tx.Commit()
+	fill(b, s, 50_000)
 	b.ReportAllocs()
 	for b.Loop() {
-		ix := newIndex()
-		if err := ix.load(context.Background(), s); err != nil {
+		s, err := Open(s.Path())
+		if err != nil {
 			b.Fatal(err)
 		}
+		s.Preload()
+		s.Suggest(context.Background(), "g", "")
+		s.Close()
 	}
 }

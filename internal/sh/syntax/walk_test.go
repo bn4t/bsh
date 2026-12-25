@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-quicktest/qt"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 )
 
 // TestWalkFileTests checks that Walk visits every node type, every node which

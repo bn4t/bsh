@@ -11,8 +11,8 @@ import (
 	"testing"
 	"testing/fstest"
 
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 	"github.com/bn4t/bsh/internal/sh/syntax"
-	"github.com/go-quicktest/qt"
 )
 
 func parseWord(t *testing.T, src string, opts ...syntax.ParserOption) *syntax.Word {

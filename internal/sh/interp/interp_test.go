@@ -23,10 +23,10 @@ import (
 	"time"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 	"github.com/bn4t/bsh/internal/sh/internal/testenv"
 	"github.com/bn4t/bsh/internal/sh/interp"
 	"github.com/bn4t/bsh/internal/sh/syntax"
-	"github.com/go-quicktest/qt"
 )
 
 // runnerRunTimeout is the context timeout used by any tests calling [Runner.Run].

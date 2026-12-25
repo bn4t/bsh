@@ -8,7 +8,7 @@ package interp
 import (
 	"strconv"
 
-	"golang.org/x/sys/unix"
+	"syscall"
 )
 
 type rlimitInfo struct {
@@ -19,16 +19,16 @@ type rlimitInfo struct {
 }
 
 var rlimits = []rlimitInfo{
-	{'c', unix.RLIMIT_CORE, 512, "core file size              (blocks, -c)"},
-	{'d', unix.RLIMIT_DATA, 1024, "data seg size               (kbytes, -d)"},
-	{'f', unix.RLIMIT_FSIZE, 512, "file size                   (blocks, -f)"},
-	{'l', unix.RLIMIT_MEMLOCK, 1024, "max locked memory           (kbytes, -l)"},
-	{'m', unix.RLIMIT_RSS, 1024, "max memory size             (kbytes, -m)"},
-	{'n', unix.RLIMIT_NOFILE, 1, "open files                          (-n)"},
-	{'s', unix.RLIMIT_STACK, 1024, "stack size                  (kbytes, -s)"},
-	{'t', unix.RLIMIT_CPU, 1, "cpu time                   (seconds, -t)"},
-	{'u', unix.RLIMIT_NPROC, 1, "max user processes                  (-u)"},
-	{'v', unix.RLIMIT_AS, 1024, "virtual memory              (kbytes, -v)"},
+	{'c', syscall.RLIMIT_CORE, 512, "core file size              (blocks, -c)"},
+	{'d', syscall.RLIMIT_DATA, 1024, "data seg size               (kbytes, -d)"},
+	{'f', syscall.RLIMIT_FSIZE, 512, "file size                   (blocks, -f)"},
+	{'l', rlimitMemlock, 1024, "max locked memory           (kbytes, -l)"},
+	{'m', rlimitRSS, 1024, "max memory size             (kbytes, -m)"},
+	{'n', syscall.RLIMIT_NOFILE, 1, "open files                          (-n)"},
+	{'s', syscall.RLIMIT_STACK, 1024, "stack size                  (kbytes, -s)"},
+	{'t', syscall.RLIMIT_CPU, 1, "cpu time                   (seconds, -t)"},
+	{'u', rlimitNproc, 1, "max user processes                  (-u)"},
+	{'v', syscall.RLIMIT_AS, 1024, "virtual memory              (kbytes, -v)"},
 }
 
 // ulimitBuiltin implements ulimit: show or set resource limits of the shell,
@@ -72,15 +72,15 @@ func (r *Runner) ulimitBuiltin(args []string) exitStatus {
 		which = []rlimitInfo{rlimits[2]} // -f
 	}
 	show := func(v uint64, unit uint64) string {
-		if v == unix.RLIM_INFINITY {
+		if v == rlimInfinity {
 			return "unlimited"
 		}
 		return strconv.FormatUint(v/unit, 10)
 	}
 	if value == "" {
 		for _, l := range which {
-			var lim unix.Rlimit
-			if err := unix.Getrlimit(l.resource, &lim); err != nil {
+			var lim syscall.Rlimit
+			if err := syscall.Getrlimit(l.resource, &lim); err != nil {
 				r.errf("ulimit: %v\n", err)
 				return exitStatus{code: 1}
 			}
@@ -100,15 +100,15 @@ func (r *Runner) ulimitBuiltin(args []string) exitStatus {
 		hard, soft = true, true
 	}
 	for _, l := range which {
-		var lim unix.Rlimit
-		if err := unix.Getrlimit(l.resource, &lim); err != nil {
+		var lim syscall.Rlimit
+		if err := syscall.Getrlimit(l.resource, &lim); err != nil {
 			r.errf("ulimit: %v\n", err)
 			return exitStatus{code: 1}
 		}
 		var v uint64
 		switch value {
 		case "unlimited":
-			v = unix.RLIM_INFINITY
+			v = rlimInfinity
 		case "hard":
 			v = lim.Max
 		case "soft":
@@ -127,7 +127,7 @@ func (r *Runner) ulimitBuiltin(args []string) exitStatus {
 		if soft {
 			lim.Cur = v
 		}
-		if err := unix.Setrlimit(l.resource, &lim); err != nil {
+		if err := syscall.Setrlimit(l.resource, &lim); err != nil {
 			r.errf("ulimit: %s: cannot modify limit: %v\n", l.desc[:27], err)
 			return exitStatus{code: 1}
 		}

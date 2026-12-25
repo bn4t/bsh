@@ -9,20 +9,14 @@ import (
 	"runtime"
 	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // osType returns bash's OSTYPE, like "darwin27.2.0" or "linux-gnu".
 func osType() string {
-	if runtime.GOOS == "linux" {
-		return "linux-gnu"
+	if release := osRelease(); release != "" {
+		return runtime.GOOS + release
 	}
-	var u unix.Utsname
-	if err := unix.Uname(&u); err == nil {
-		return runtime.GOOS + unix.ByteSliceToString(u.Release[:])
-	}
-	return runtime.GOOS
+	return runtime.GOOS + "-gnu"
 }
 
 // cpuTimes returns the user and system CPU time of the shell and of its

@@ -65,7 +65,7 @@ const historyUsage = `usage: history [N]                       show the last N c
        history import [--format bash|zsh] [FILE...]
                                           import ~/.bash_history and ~/.zsh_history
        history stats                      summary and most used programs
-       history path                       print the database location`
+       history path                       print where the history is`
 
 type histStyles struct {
 	id, date, fail, dir term.Style
@@ -84,7 +84,7 @@ func newHistStyles(w io.Writer) histStyles {
 	}
 }
 
-// openHistory opens the history database for a builtin to query, even in a
+// openHistory opens the history for a builtin to query, even in a
 // non-interactive shell, which doesn't record history, as in
 // bsh -c 'history search docker'. It reports whether there is one.
 func (sh *Shell) openHistory() bool {
@@ -171,11 +171,7 @@ func (sh *Shell) historyBuiltin(ctx context.Context, stdout, stderr io.Writer, c
 		}
 		return nil
 	case sub == "path":
-		p := sh.opts.HistoryPath
-		if p == "" {
-			p = history.DefaultPath()
-		}
-		fmt.Fprintln(stdout, p)
+		fmt.Fprintln(stdout, sh.hist.Path())
 		return nil
 	case sub == "-h" || sub == "--help" || sub == "help":
 		fmt.Fprintln(stdout, historyUsage)

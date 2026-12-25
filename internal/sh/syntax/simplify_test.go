@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-quicktest/qt"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 )
 
 type simplifyTest struct {

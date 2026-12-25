@@ -13,17 +13,16 @@ import (
 	"syscall"
 
 	"github.com/bn4t/bsh/internal/sh/syntax"
-	"golang.org/x/sys/unix"
 )
 
 func mkfifo(path string, mode uint32) error {
-	return unix.Mkfifo(path, mode)
+	return syscall.Mkfifo(path, mode)
 }
 
 // defaultAccess is similar to checking the permission bits from [io/fs.FileInfo],
 // but it also takes into account the current user's role.
 func defaultAccess(ctx context.Context, path string, mode AccessMode) error {
-	return unix.Access(path, uint32(mode))
+	return syscall.Access(path, uint32(mode))
 }
 
 // unTestOwnOrGrp implements the -O and -G unary tests. If the file does not

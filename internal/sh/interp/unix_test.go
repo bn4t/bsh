@@ -17,10 +17,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bn4t/bsh/internal/ptytest"
 	"github.com/bn4t/bsh/internal/sh/expand"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 	"github.com/bn4t/bsh/internal/sh/interp"
-	"github.com/creack/pty"
-	"github.com/go-quicktest/qt"
 )
 
 func TestRunnerTerminalStdIO(t *testing.T) {
@@ -39,7 +39,7 @@ func TestRunnerTerminalStdIO(t *testing.T) {
 			return pw, pr
 		}, "end\n"},
 		{"Pseudo", func(t *testing.T) (io.Writer, io.Reader) {
-			primary, secondary, err := pty.Open()
+			primary, secondary, err := ptytest.Open()
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -115,7 +115,7 @@ func TestRunnerTerminalExec(t *testing.T) {
 			// as it closes the secondary terminal via a defer,
 			// possibly before the command has finished.
 			// That can lead to "signal: hangup" flakes.
-			primary, secondary, err := pty.Open()
+			primary, secondary, err := ptytest.Open()
 			if err != nil {
 				t.Fatal(err)
 			}

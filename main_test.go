@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/creack/pty"
+	"github.com/bn4t/bsh/internal/ptytest"
 )
 
 // TestMain lets the tests run the test binary itself as bsh.
@@ -50,7 +50,7 @@ func startSession(t *testing.T) *session {
 		"BSH_TERM_INTEGRATION=0",
 		"PROMPT_COMMAND=",
 	)
-	f, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 30, Cols: 100})
+	f, err := ptytest.Start(cmd, 30, 100)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +194,7 @@ func TestResizeRedrawsPrompt(t *testing.T) {
 	s.send("echo typed")
 	s.expect("echo typed")
 	// Resizing the pty sends SIGWINCH to the shell; no key is pressed.
-	if err := pty.Setsize(s.pty, &pty.Winsize{Rows: 40, Cols: 120}); err != nil {
+	if err := ptytest.SetSize(s.pty, 40, 120); err != nil {
 		t.Fatal(err)
 	}
 	s.expect("❯ echo typed")

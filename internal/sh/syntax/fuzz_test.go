@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-quicktest/qt"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 )
 
 func FuzzQuote(f *testing.F) {

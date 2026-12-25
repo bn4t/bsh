@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/go-quicktest/qt"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 
 	"github.com/bn4t/bsh/internal/sh/syntax"
 	"github.com/bn4t/bsh/internal/sh/syntax/typedjson"

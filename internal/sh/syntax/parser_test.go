@@ -19,9 +19,8 @@ import (
 	"testing/iotest"
 	"time"
 
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 	"github.com/bn4t/bsh/internal/sh/internal/testenv"
-	"github.com/go-quicktest/qt"
-	"github.com/google/go-cmp/cmp"
 )
 
 func TestParseFiles(t *testing.T) {
@@ -418,8 +417,6 @@ func confirmParse(in, cmd string, wantErr bool) func(*testing.T) {
 	}
 }
 
-var cmpOpt = cmp.FilterValues(func(p1, p2 Pos) bool { return true }, cmp.Ignore())
-
 func singleParse(p *Parser, in string, want *File) func(t *testing.T) {
 	return func(t *testing.T) {
 		t.Helper()
@@ -429,7 +426,7 @@ func singleParse(p *Parser, in string, want *File) func(t *testing.T) {
 			t.Fatalf("Unexpected error: %v", err)
 		}
 		Walk(got, sanityChecker{tb: t, src: in, lang: p.lang}.visit)
-		qt.Assert(t, qt.CmpEquals(got, want, cmpOpt))
+		qt.Assert(t, qt.DeepEquals(got, want, posType))
 	}
 }
 
@@ -2626,7 +2623,7 @@ func TestParseDocument(t *testing.T) {
 			}
 			Walk(got, sanityChecker{tb: t, src: tc.in}.visit)
 			want := &Word{Parts: tc.want}
-			qt.Assert(t, qt.CmpEquals(got, want, cmpOpt))
+			qt.Assert(t, qt.DeepEquals(got, want, posType))
 		})
 	}
 }
@@ -2719,7 +2716,7 @@ func TestParseArithmetic(t *testing.T) {
 				t.Fatal(err)
 			}
 			Walk(got, sanityChecker{tb: t, src: tc.in}.visit)
-			qt.Assert(t, qt.CmpEquals(got, tc.want, cmpOpt))
+			qt.Assert(t, qt.DeepEquals(got, tc.want, posType))
 		})
 	}
 }

@@ -28,7 +28,6 @@ import (
 	"time"
 
 	"github.com/bn4t/bsh/internal/term"
-	"golang.org/x/sys/unix"
 )
 
 var (
@@ -50,9 +49,9 @@ func newJobControl(tty *os.File) (*jobControl, error) {
 	}
 	// Like bash, put the shell in its own process group and make it the
 	// terminal's foreground group.
-	pgid := unix.Getpgrp()
+	pgid := syscall.Getpgrp()
 	if pgid != os.Getpid() {
-		if err := unix.Setpgid(0, 0); err == nil {
+		if err := syscall.Setpgid(0, 0); err == nil {
 			pgid = os.Getpid()
 		}
 	}
@@ -72,8 +71,8 @@ func (jc *jobControl) setForeground(pgid int) error {
 	signal.Ignore(syscall.SIGTTOU)
 	defer signal.Reset(syscall.SIGTTOU)
 	for {
-		err := unix.IoctlSetPointerInt(jc.tty, unix.TIOCSPGRP, pgid)
-		if err != unix.EINTR {
+		err := term.SetForeground(jc.tty, pgid)
+		if err != syscall.EINTR {
 			return err
 		}
 	}
@@ -114,7 +113,7 @@ type jobProc struct {
 	pid     int
 	stopped bool
 	exited  bool
-	status  unix.WaitStatus
+	status  syscall.WaitStatus
 }
 
 func (jc *jobControl) newGroup(fg bool) *jobGroup {
@@ -174,7 +173,7 @@ func (g *jobGroup) signal(sig syscall.Signal) error {
 	if pgid == 0 {
 		return nil
 	}
-	return unix.Kill(-pgid, sig)
+	return syscall.Kill(-pgid, sig)
 }
 
 // foreground puts the job in the foreground and continues it if stopped.
@@ -187,7 +186,7 @@ func (g *jobGroup) foreground() {
 	g.mu.Unlock()
 	if pgid != 0 {
 		_ = g.jc.setForeground(pgid)
-		_ = unix.Kill(-pgid, unix.SIGCONT)
+		_ = syscall.Kill(-pgid, syscall.SIGCONT)
 	}
 }
 
@@ -200,7 +199,7 @@ func (g *jobGroup) background() {
 	g.markContinuedLocked()
 	g.mu.Unlock()
 	if pgid != 0 {
-		_ = unix.Kill(-pgid, unix.SIGCONT)
+		_ = syscall.Kill(-pgid, syscall.SIGCONT)
 	}
 }
 
@@ -274,9 +273,9 @@ func (g *jobGroup) startLocked(path string, args, env []string, dir string, file
 // waitLoop reaps a process, tracking when it stops, continues and exits.
 func (g *jobGroup) waitLoop(p *jobProc) {
 	for {
-		var ws unix.WaitStatus
-		_, err := unix.Wait4(p.pid, &ws, unix.WUNTRACED|unix.WCONTINUED, nil)
-		if err == unix.EINTR {
+		var ws syscall.WaitStatus
+		_, err := syscall.Wait4(p.pid, &ws, syscall.WUNTRACED|syscall.WCONTINUED, nil)
+		if err == syscall.EINTR {
 			continue
 		}
 		stopped, continued, _ := waitState(ws)
@@ -336,7 +335,7 @@ func (g *jobGroup) status() uint8 {
 	return waitStatusCode(g.last.status)
 }
 
-func waitStatusCode(ws unix.WaitStatus) uint8 {
+func waitStatusCode(ws syscall.WaitStatus) uint8 {
 	if stopped, _, sig := waitState(ws); stopped {
 		return 128 + uint8(sig)
 	}
@@ -347,7 +346,7 @@ func waitStatusCode(ws unix.WaitStatus) uint8 {
 }
 
 // stopStatus is the status of a command stopped by Ctrl-Z, like bash.
-const stopStatus = 128 + uint8(unix.SIGTSTP)
+const stopStatus = 128 + uint8(syscall.SIGTSTP)
 
 // runJobProcess runs a program as part of job g and waits for it to exit or
 // stop, like DefaultExecHandler does for a program without job control.
@@ -396,7 +395,7 @@ func runJobProcess(ctx context.Context, g *jobGroup, hc HandlerContext, killTime
 	}
 	copiers.Wait()
 	code := waitStatusCode(ws)
-	if ws.Signaled() && ws.Signal() == unix.SIGINT {
+	if ws.Signaled() && ws.Signal() == syscall.SIGINT {
 		// Like bash, Ctrl-C in a foreground job abandons the rest of the
 		// command line, as if the shell itself had been interrupted.
 		g.mu.Lock()
@@ -416,7 +415,7 @@ func runJobProcess(ctx context.Context, g *jobGroup, hc HandlerContext, killTime
 // waitProc waits for p to exit, or for the job to stop. When the context is
 // cancelled, the process is signalled, except when the cancellation is
 // because the job stopped.
-func (g *jobGroup) waitProc(ctx context.Context, p *jobProc, killTimeout time.Duration) (unix.WaitStatus, bool) {
+func (g *jobGroup) waitProc(ctx context.Context, p *jobProc, killTimeout time.Duration) (syscall.WaitStatus, bool) {
 	ctxDone := ctx.Done()
 	var killTimer <-chan time.Time
 	for {
@@ -433,7 +432,7 @@ func (g *jobGroup) waitProc(ctx context.Context, p *jobProc, killTimeout time.Du
 		select {
 		case <-changed:
 		case <-killTimer:
-			_ = unix.Kill(p.pid, unix.SIGKILL)
+			_ = syscall.Kill(p.pid, syscall.SIGKILL)
 			killTimer = nil
 		case <-ctxDone:
 			ctxDone = nil
@@ -445,12 +444,12 @@ func (g *jobGroup) waitProc(ctx context.Context, p *jobProc, killTimeout time.Du
 				// Another process of the job got Ctrl-C; this one
 				// got it too, so let it finish on its own.
 			default:
-				sig := unix.SIGINT
+				sig := syscall.SIGINT
 				if ks, ok := cause.(killSignal); ok {
-					sig = unix.Signal(ks)
+					sig = syscall.Signal(ks)
 				}
-				_ = unix.Kill(p.pid, sig)
-				_ = unix.Kill(p.pid, unix.SIGCONT) // a stopped process can't die
+				_ = syscall.Kill(p.pid, sig)
+				_ = syscall.Kill(p.pid, syscall.SIGCONT) // a stopped process can't die
 				if killTimeout > 0 {
 					killTimer = time.After(killTimeout)
 				}
@@ -542,8 +541,18 @@ func signalByName(s string) (syscall.Signal, bool) {
 	if len(name) < 3 || name[:3] != "SIG" {
 		name = "SIG" + name
 	}
-	sig := unix.SignalNum(upper(name))
+	sig := signalNum(upper(name))
 	return sig, sig != 0
+}
+
+// signalNum returns the signal with a name like "SIGTERM", or zero.
+func signalNum(name string) syscall.Signal {
+	for sig, n := range sigNames {
+		if n == name {
+			return sig
+		}
+	}
+	return 0
 }
 
 func upper(s string) string {
@@ -558,7 +567,7 @@ func upper(s string) string {
 
 // signalName returns a signal's name without "SIG", like "TERM".
 func signalName(sig syscall.Signal) string {
-	name := unix.SignalName(sig)
+	name := sigNames[sig]
 	if len(name) > 3 {
 		return name[3:]
 	}
@@ -569,7 +578,7 @@ func signalName(sig syscall.Signal) string {
 func allSignals() []syscall.Signal {
 	var sigs []syscall.Signal
 	for i := 1; i < 65; i++ {
-		if unix.SignalName(syscall.Signal(i)) != "" {
+		if sigNames[syscall.Signal(i)] != "" {
 			sigs = append(sigs, syscall.Signal(i))
 		}
 	}
@@ -577,7 +586,7 @@ func allSignals() []syscall.Signal {
 }
 
 // sendSignal signals a process, or a process group when pid is negative.
-func sendSignal(pid int, sig syscall.Signal) error { return unix.Kill(pid, sig) }
+func sendSignal(pid int, sig syscall.Signal) error { return syscall.Kill(pid, sig) }
 
 // changedCh returns a channel closed on the job's next state change.
 func (g *jobGroup) changedCh() <-chan struct{} {

@@ -6,7 +6,7 @@ package syntax
 import (
 	"testing"
 
-	"github.com/go-quicktest/qt"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 )
 
 func TestQuote(t *testing.T) {

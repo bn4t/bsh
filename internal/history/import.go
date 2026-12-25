@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,9 +34,8 @@ func (s *Store) ImportFile(ctx context.Context, path, format string) (int, error
 
 	// Give untimestamped entries synthetic times before existing history.
 	base := time.Now()
-	var minStarted int64
-	if err := s.db.QueryRowContext(ctx, `SELECT COALESCE(MIN(started_at), 0) FROM history`).Scan(&minStarted); err == nil && minStarted > 0 {
-		base = time.UnixMilli(minStarted)
+	if st, err := s.Stats(ctx, 0); err == nil && st.Total > 0 && st.First.UnixMilli() > 0 {
+		base = st.First
 	}
 	for i := range entries {
 		if entries[i].StartedAt.IsZero() {
@@ -43,30 +43,14 @@ func (s *Store) ImportFile(ctx context.Context, path, format string) (int, error
 		}
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
+	entries = slices.DeleteFunc(entries, func(e Entry) bool { return strings.TrimSpace(e.Command) == "" })
+	for i := range entries {
+		entries[i].Session, entries[i].Hostname = "import:"+format, s.hostname
+	}
+	if err := s.addAll(entries); err != nil {
 		return 0, err
 	}
-	defer tx.Rollback() //nolint:errcheck
-	stmt, err := tx.PrepareContext(ctx,
-		`INSERT INTO history (command, cwd, exit_code, started_at, duration_ms, session, hostname)
-		 VALUES (?, '', 0, ?, ?, ?, ?)`)
-	if err != nil {
-		return 0, err
-	}
-	defer stmt.Close()
-	session := "import:" + format
-	n := 0
-	for _, e := range entries {
-		if strings.TrimSpace(e.Command) == "" {
-			continue
-		}
-		if _, err := stmt.ExecContext(ctx, e.Command, e.StartedAt.UnixMilli(), e.Duration.Milliseconds(), session, s.hostname); err != nil {
-			return n, err
-		}
-		n++
-	}
-	return n, tx.Commit()
+	return len(entries), nil
 }
 
 func detectFormat(data []byte) string {

@@ -135,7 +135,10 @@ func New(opts Options) (*Shell, error) {
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "bsh: history disabled: %v\n", err)
 		} else {
-			h.EnableIndex()
+			if h.ImportErr != nil {
+				fmt.Fprintf(os.Stderr, "bsh: could not import the previous history: %v\n", h.ImportErr)
+			}
+			h.Preload()
 			sh.hist = h
 		}
 	}
@@ -445,9 +448,7 @@ func (sh *Shell) Interactive() int {
 		sh.runner.ReportJobs(os.Stderr)
 		if sh.hist != nil {
 			// Commands from other sessions become suggestions too.
-			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-			sh.hist.Refresh(ctx)
-			cancel()
+			sh.hist.Refresh()
 		}
 		return editor.Config{
 			Prompt:       sh.prompt() + sh.promptEnd(),

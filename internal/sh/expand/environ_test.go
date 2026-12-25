@@ -6,7 +6,7 @@ package expand
 import (
 	"testing"
 
-	"github.com/go-quicktest/qt"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 )
 
 func TestListEnviron(t *testing.T) {

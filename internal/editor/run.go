@@ -9,8 +9,6 @@ import (
 	"sync/atomic"
 	"syscall"
 
-	"golang.org/x/sys/unix"
-
 	"github.com/bn4t/bsh/internal/term"
 )
 
@@ -57,12 +55,12 @@ type terminal struct {
 func newTerminal(in, out *os.File) (*terminal, error) {
 	t := &terminal{in: in, out: out, fd: int(in.Fd()), results: make(chan any, 16)}
 	var p [2]int
-	if err := unix.Pipe(p[:]); err != nil {
+	if err := syscall.Pipe(p[:]); err != nil {
 		return nil, err
 	}
 	t.wakeR, t.wakeW = p[0], p[1]
-	_ = unix.SetNonblock(t.wakeR, true)
-	_ = unix.SetNonblock(t.wakeW, true)
+	_ = syscall.SetNonblock(t.wakeR, true)
+	_ = syscall.SetNonblock(t.wakeW, true)
 	t.winch = make(chan os.Signal, 1)
 	signal.Notify(t.winch, syscall.SIGWINCH)
 	go func() {
@@ -77,12 +75,12 @@ func newTerminal(in, out *os.File) (*terminal, error) {
 func (t *terminal) close() {
 	signal.Stop(t.winch)
 	close(t.winch)
-	unix.Close(t.wakeR)
-	unix.Close(t.wakeW)
+	syscall.Close(t.wakeR)
+	syscall.Close(t.wakeW)
 }
 
 // wake interrupts the poll in edit.
-func (t *terminal) wake() { _, _ = unix.Write(t.wakeW, []byte{0}) }
+func (t *terminal) wake() { _, _ = syscall.Write(t.wakeW, []byte{0}) }
 
 // start runs background work, delivering its result as an event.
 func (t *terminal) start(c cmd) {
@@ -130,9 +128,9 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 		if t.dec.Pending() && !t.dec.InPaste() {
 			timeout = 30 // a lone Escape: wait briefly for the rest of a sequence
 		}
-		fds := []unix.PollFd{{Fd: int32(t.fd), Events: unix.POLLIN}, {Fd: int32(t.wakeR), Events: unix.POLLIN}}
-		n, err := unix.Poll(fds, timeout)
-		if errors.Is(err, unix.EINTR) {
+		fds := []term.PollFd{{Fd: int32(t.fd), Events: term.PollIn}, {Fd: int32(t.wakeR), Events: term.PollIn}}
+		n, err := term.Poll(fds, timeout)
+		if errors.Is(err, syscall.EINTR) {
 			continue
 		}
 		if err != nil {
@@ -145,7 +143,7 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 		if fds[1].Revents != 0 {
 			var drain [64]byte
 			for {
-				if k, _ := unix.Read(t.wakeR, drain[:]); k <= 0 {
+				if k, _ := syscall.Read(t.wakeR, drain[:]); k <= 0 {
 					break
 				}
 			}
@@ -176,8 +174,8 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 			if t.dec.InPaste() {
 				size = len(buf)
 			}
-			k, err := unix.Read(t.fd, buf[:size])
-			if errors.Is(err, unix.EINTR) || errors.Is(err, unix.EAGAIN) {
+			k, err := syscall.Read(t.fd, buf[:size])
+			if errors.Is(err, syscall.EINTR) || errors.Is(err, syscall.EAGAIN) {
 				continue
 			}
 			if k <= 0 {
@@ -241,8 +239,8 @@ func (t *terminal) clear() {
 
 // readable reports whether input is waiting, within timeout milliseconds.
 func (t *terminal) readable(timeout int) bool {
-	fds := []unix.PollFd{{Fd: int32(t.fd), Events: unix.POLLIN}}
-	n, _ := unix.Poll(fds, timeout)
+	fds := []term.PollFd{{Fd: int32(t.fd), Events: term.PollIn}}
+	n, _ := term.Poll(fds, timeout)
 	return n > 0
 }
 

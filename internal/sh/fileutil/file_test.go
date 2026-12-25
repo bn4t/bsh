@@ -8,7 +8,7 @@ import (
 	"testing"
 
 	"github.com/bn4t/bsh/internal/sh/fileutil"
-	"github.com/go-quicktest/qt"
+	"github.com/bn4t/bsh/internal/sh/internal/qt"
 )
 
 func TestShebang(t *testing.T) {
