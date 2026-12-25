@@ -14,6 +14,34 @@ import (
 // These commands run often enough to be compiled. The output is Bash's.
 var compiledTests = []struct{ in, want string }{
 	{
+		`n=; for i in {1..9}; do (echo $((i+$n))); echo $? $((i+n)) $(($n+i)); done 2>/dev/null | tail -2`,
+		"1 8 8\n1 9 9\n",
+	},
+	{
+		`n=; for i in {1..9}; do ((0 && $n)); echo $?; ((i || $n)); echo $?; done 2>/dev/null | tail -2`,
+		"1\n1\n",
+	},
+	{
+		`n=; for i in {1..9}; do ((x = i ? 1 : $n)); echo $? [$x]; done 2>/dev/null | tail -1`,
+		"1 []\n",
+	},
+	{
+		`f() { ((r = $1 * $2)); echo $? $r; }; for i in {1..9}; do f $i 2; done | tail -1; f 1+1 2; f 3 1+1; f "" 2 2>/dev/null; f 2 "" 2>/dev/null`,
+		"0 18\n0 3\n0 4\n1 4\n1 4\n",
+	},
+	{
+		`e=1+2; for i in {1..9}; do x=$(($e*i)); ((y=$i*$e)); done; echo $x $y $((e*i))`,
+		"19 11 27\n",
+	},
+	{
+		`a=(1 "" 1+1); for i in 0 1 2 0 1 2 0 1 2; do ((r = 3*a[i])); echo $r; ((r = 3*${a[$i]})); echo $? $r; done 2>/dev/null | tail -6`,
+		"3\n0 3\n0\n1 0\n6\n0 4\n",
+	},
+	{
+		`for i in {1..9}; do ((i > 0 || $(echo r >&2; echo 1))); done 2>&1 | wc -l | tr -d " "`,
+		"9\n",
+	},
+	{
 		`for i in 1 2 3; do if [ $i = 2 ]; then continue; echo no; fi; echo $i; done`,
 		"1\n3\n",
 	},

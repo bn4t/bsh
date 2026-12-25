@@ -21,8 +21,8 @@ import (
 // The config specifies shell expansion options; nil behaves the same as an
 // empty config.
 //
-// Unlike in Bash, each word in expr is only expanded once evaluation reaches
-// it, and is then evaluated as a separate expression.
+// Like in Bash, all expansions are performed first, and their results are part
+// of the text of the expression rather than values.
 func Arithm(cfg *Config, expr syntax.ArithmExpr) (int, error) {
 	if cfg != nil {
 		if n, ok := quickArithm(cfg.Env, expr); ok {
@@ -31,7 +31,7 @@ func Arithm(cfg *Config, expr syntax.ArithmExpr) (int, error) {
 	}
 	e := newExpander(cfg)
 	defer e.release()
-	return e.arithm(expr)
+	return e.evalArithm(expr)
 }
 
 // arithmExp evaluates an expression within an expansion like $((expr)) or
@@ -40,14 +40,14 @@ func (e *expander) arithmExp(expr syntax.ArithmExpr) (int, error) {
 	if n, ok := quickArithm(e.Env, expr); ok {
 		return int(n), nil
 	}
-	n, err := e.arithm(expr)
+	n, err := e.evalArithm(expr)
 	return n, internal.Fatal(err)
 }
 
 // subscript evaluates the subscript of an indexed array element like a[i].
 // Like in Bash, an error doing so is fatal, even in an arithmetic command.
 func (e *expander) subscript(idx syntax.ArithmExpr) (int, error) {
-	n, err := e.arithm(idx)
+	n, err := e.evalArithm(idx)
 	return n, internal.Fatal(err)
 }
 
@@ -78,6 +78,9 @@ func (e *expander) arithmExpr(expr syntax.ArithmExpr) (int, error) {
 		case syntax.Inc, syntax.Dec:
 			name, idx, oldStr, err := e.arithmVar(expr.X)
 			if errors.Is(err, errNotVariable) {
+				if expr.Post {
+					return 0, fmt.Errorf("arithmetic syntax error: operand expected before %s", expr.Op)
+				}
 				// Like Bash, --5 negates twice rather than decrementing.
 				return e.arithm(expr.X)
 			}
@@ -216,16 +219,9 @@ func (e *expander) arithmString(str, token string) (int, error) {
 	if syntax.ValidName(str) {
 		return e.arithmString(e.envGet(str), str)
 	}
-	expr, err := e.parseArithm(str)
+	expr, err := e.parseArithmText(str)
 	if err != nil {
-		return 0, fmt.Errorf("%s: arithmetic syntax error in expression", str)
-	}
-	if !arithmValueExpr(expr) {
-		return 0, fmt.Errorf("%s: arithmetic syntax error: operand expected", str)
-	}
-	if word, ok := expr.(*syntax.Word); ok && word.Lit() == str {
-		// A single token which is neither a number nor a name.
-		return 0, fmt.Errorf("%s: value too great for base", str)
+		return 0, err
 	}
 	return e.arithm(expr)
 }

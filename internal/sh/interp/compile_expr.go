@@ -29,6 +29,10 @@ type intExpr struct {
 	fn  intFunc
 	sym *symbol // instead of fn, for a variable
 	n   int64   // if both are nil
+
+	// dollar is set for $x rather than x, which must have a number: as the
+	// value is part of the text, anything else may change how it is parsed.
+	dollar bool
 }
 
 func (x *intExpr) get(r *Runner) (int64, bool) {
@@ -36,6 +40,9 @@ func (x *intExpr) get(r *Runner) (int64, bool) {
 		vr := r.sym(x.sym)
 		if vr.isNum {
 			return vr.num, true
+		}
+		if x.dollar {
+			return vr.int()
 		}
 		return r.varInt(vr)
 	}
@@ -145,6 +152,18 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 			if cond == nil || x == nil || y == nil {
 				return nil
 			}
+			if expand.ArithmExpands(alt) {
+				// Even what isn't evaluated must be valid.
+				return &intExpr{fn: func(r *Runner) (int64, bool) {
+					n, ok := cond.get(r)
+					a, ok2 := x.get(r)
+					b, ok3 := y.get(r)
+					if n != 0 {
+						b = a
+					}
+					return b, ok && ok2 && ok3
+				}}
+			}
 			return &intExpr{fn: func(r *Runner) (int64, bool) {
 				n, ok := cond.get(r)
 				if !ok {
@@ -159,6 +178,16 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 		x, y := c.arithm(expr.X), c.arithm(expr.Y)
 		if x == nil || y == nil {
 			return nil
+		}
+		if isAnd := expr.Op == syntax.AndArit; (isAnd || expr.Op == syntax.OrArit) && expand.ArithmExpands(expr.Y) {
+			return &intExpr{fn: func(r *Runner) (int64, bool) {
+				m, ok := x.get(r)
+				n, ok2 := y.get(r)
+				if isAnd {
+					return boolInt(m != 0 && n != 0), ok && ok2
+				}
+				return boolInt(m != 0 || n != 0), ok && ok2
+			}}
 		}
 		if fn := binaryInt(expr.Op, x, y); fn != nil {
 			return &intExpr{fn: fn}
@@ -410,9 +439,10 @@ func (c *compiler) arithmWord(word *syntax.Word) *intExpr {
 		if !ok {
 			return nil
 		}
+		arithmElem := !part.Dollar.IsValid() // like a[i]
 		switch p.kind {
 		case partSym:
-			return &intExpr{sym: p.sym}
+			return &intExpr{sym: p.sym, dollar: !arithmElem}
 		case partInt:
 			return p.int
 		}
@@ -421,7 +451,10 @@ func (c *compiler) arithmWord(word *syntax.Word) *intExpr {
 			if !ok {
 				return 0, false
 			}
-			return strInt(str)
+			if arithmElem {
+				return strInt(str) // where empty means zero
+			}
+			return expand.ParseArithmNum(str)
 		}}
 	}
 	return nil

@@ -1465,7 +1465,7 @@ func (e *expander) sliceElems(pe *syntax.ParamExp, elems []string, indexes []int
 		elems = append([]string{e.Env.Get("0").Str}, elems...)
 	}
 	if pe.Slice.Offset != nil {
-		offset, err := e.arithm(pe.Slice.Offset)
+		offset, err := e.evalArithm(pe.Slice.Offset)
 		if err != nil {
 			return elems
 		}
@@ -1486,7 +1486,7 @@ func (e *expander) sliceElems(pe *syntax.ParamExp, elems []string, indexes []int
 		}
 	}
 	if pe.Slice.Length != nil {
-		length, err := e.arithm(pe.Slice.Length)
+		length, err := e.evalArithm(pe.Slice.Length)
 		if err != nil {
 			return elems
 		}

@@ -1883,7 +1883,7 @@ echo ${a[@]+set} ${a[*]:+set}; [[ ${a[@]:+y} == y ]] && echo y; x=${a[@]:0:1}; e
 	{
 		`o='(' c=')'; for i in {1..12}; do o=$o$o c=$c$c; done; eval "f() { echo \$(( $o\$(f)$c )); }"; f 2>err
 read -r l <err; echo "$l"`,
-		"0\nstatement nesting is deeper than 10000 levels\n #IGNORE bash has no limit by default",
+		"statement nesting is deeper than 10000 levels\n #IGNORE bash has no limit by default",
 	},
 	{
 		`o='${x:-' c='}'; for i in {1..13}; do o=$o$o c=$c$c; done; eval "f() { echo \"$o\$(f)$c\"; }"; f 2>err; read -r l <err; echo "$l"`,
@@ -3080,18 +3080,22 @@ read -r l <err; echo "$l"`,
 	{"a=; echo $((a+1)); unset u; echo $((u+1))", "1\n1\n"},
 	{"x='2#101'; echo $((x)); x='0x1f'; echo $((x+1)); x=-3; echo $((x)) $((-x))", "5\n32\n-3 3\n"},
 	{"let 'a = 5 + 4'; echo $a", "9\n"},
-	// Bash substitutes an expansion like $x before parsing the expression,
-	// so that x='1+2' gives $(($x*2)) a value of 5. We evaluate the expanded
-	// word as an expression of its own, a known divergence which only shows
-	// when an expansion holds an operator, and is not worth implementing.
-	{"x='1+2'; echo $(($x*2)) $((${x}*2)) $((\"$x\"*2)) $(($x$x))", "6 6 6 24\n #IGNORE an expansion is evaluated on its own; not worth implementing"},
-	{"a=1 b=2; echo $((-$a)) $(($a - -$b)) $(($a$b + 1)) $(($(echo 1+1) * 2))", "-1 3 13 4\n #IGNORE an expansion is evaluated on its own; not worth implementing"},
-	{"x='1+2'; a=(5 6 7); i=1; echo $((a[$i] * $x)) $((${a[$i]} + $x * 2)) ${a[@]:$i:$x-2}", "18 12 6\n #IGNORE an expansion is evaluated on its own; not worth implementing"},
-	{"i='1+1'; a=(0 1 2 3 4); echo $((a[$i*2])); ((a[$i*2] = 9)); ((a[$i*2]++)); let \"a[$i*2] += 1\"; echo ${a[@]}", "4\n0 1 2 4 10\n #IGNORE an expansion is evaluated on its own; not worth implementing"},
-	{"x='1+2'; let r=$x*2; ((r2 = $x * 2)); echo $r $r2; (($x > 2)) && echo gt", "6 6\ngt\n #IGNORE an expansion is evaluated on its own; not worth implementing"},
-	{"e=; echo $(($e + 1)); (echo $(($e * 2))) 2>/dev/null; echo $?", "1\n0\n0\n #IGNORE an expansion is evaluated on its own; not worth implementing"},
-	{"x=5 y=1; echo $((- -x + $y)) $((+ +x + $y)) $((! !x + $y)) $x; x=-y y=3; echo $((- $x)) $((-$x)) $y", "6 6 2 5\n3 3 3\n #IGNORE an expansion is evaluated on its own; not worth implementing"},
-	{"echo $((1 ? 2 : $(echo ran >&2; echo 3))) $((0 && $(echo ran >&2; echo 4))) $((1 || $(echo ran >&2; echo 5)))", "2 0 1\n #IGNORE skipped operands are not expanded"},
+	// An expansion like $x is performed before parsing the expression, even in
+	// operands which are not evaluated.
+	{"x='1+2'; echo $(($x*2)) $((${x}*2)) $((\"$x\"*2)) $(($x$x))", "5 5 5 24\n"},
+	{"a=1 b=2; echo $((-$a)) $(($a - -$b)) $(($a$b + 1)) $(($(echo 1+1) * 2))", "-1 3 13 3\n"},
+	{"x='1+2'; a=(5 6 7); i=1; echo $((a[$i] * $x)) $((${a[$i]} + $x * 2)) ${a[@]:$i:$x-2}", "8 11 6\n"},
+	{"i='1+1'; a=(0 1 2 3 4); echo $((a[$i*2])); ((a[$i*2] = 9)); ((a[$i*2]++)); let \"a[$i*2] += 1\"; echo ${a[@]}", "3\n0 1 2 11 4\n"},
+	{"x='1+2'; let r=$x*2; ((r2 = $x * 2)); echo $r $r2; (($x > 2)) && echo gt", "5 5\ngt\n"},
+	{"e=; echo $(($e + 1)); (echo $(($e * 2))) 2>/dev/null; echo $?", "1\n1\n"},
+	{"x=5 y=1; echo $((- -x + $y)) $((+ +x + $y)) $((! !x + $y)) $x; x=-y y=3; echo $((- $x)) $((-$x)) $y", "6 6 2 5\n3 2 2\n"},
+	{"echo $((1 ? 2 : $(echo ran >&2; echo 3))) $((0 && $(echo ran >&2; echo 4))) $((1 || $(echo ran >&2; echo 5)))", "ran\nran\nran\n2 0 1\n"},
+	{"n=; s=' '; (echo $((1+$n))) 2>/dev/null; echo $?; (echo $(($s*2))) 2>/dev/null; echo $?; echo $(($n)) $(($n+1)) $((1+n))", "1\n1\n0 1 1\n"},
+	{"n=; for i in {1..9}; do (( 0 && $n )); echo $?; ((i<9 || $n)); echo $?; done 2>/dev/null | tail -2", "1\n1\n"},
+	{"n=; for i in {1..9}; do ((n = i > 8 ? $n : 1)); echo $? $n; n=; done 2>/dev/null | tail -1", "1\n"},
+	{"n=; (echo $(($n?5<0x10&$n:${n}))) 2>/dev/null; echo $?; a=(5 6 7); (echo ${a[1+$n]}) 2>/dev/null; echo $?; (z=abc; echo ${z:2*$n}) 2>/dev/null; echo $?", "1\n1\n1\n"},
+	{"e=1+2; for i in {1..9}; do x=$(($e*i)); ((y=$e*$i)); done; echo $x $y", "19 19\n"},
+	{"x=1; echo $((x++ + $x)) $x; declare -A m=(['a b']=5); k='a b' e=1+1; echo $((m[$k]+1)) $((m[\"$k\"]*$e))", "2 2\n6 6\n"},
 	// A value is not subject to expansions like $y or $(cmd), except
 	// within an array subscript.
 	{"x='$(echo 42)'; (echo $((x))) 2>/dev/null; echo $?", "1\n"},
