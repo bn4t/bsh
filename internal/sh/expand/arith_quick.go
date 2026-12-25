@@ -141,6 +141,11 @@ func pureArithm(ints internal.IntVars, expr syntax.ArithmExpr) (int64, bool) {
 		if !ok {
 			return 0, false
 		}
+		if word := ArithmJoinsMinus(expr); word != nil {
+			if n, ok := pureArithm(ints, word); !ok || n < 0 {
+				return 0, false
+			}
+		}
 		val, err := binArit(expr.Op, x, y)
 		return val, err == nil
 	}

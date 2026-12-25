@@ -46,7 +46,7 @@ func (sh *Shell) loadCompletion(command string) bool {
 		sh.compHelpersLoaded = true
 		src = compHelpers + "\n" + src
 	}
-	prog, err := syntax.NewParser().Parse(strings.NewReader(src), "")
+	prog, err := syntax.NewParser(syntax.ArithmTexts(true)).Parse(strings.NewReader(src), "")
 	if err != nil {
 		return false
 	}

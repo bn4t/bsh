@@ -155,6 +155,12 @@ func atoi(s string) int64 {
 	return n
 }
 
+// newParser returns a parser for code run by the shell itself, which accepts
+// malformed arithmetic, as that is only an error once it is evaluated.
+func newParser(options ...syntax.ParserOption) *syntax.Parser {
+	return syntax.NewParser(append(options, syntax.ArithmTexts(true))...)
+}
+
 type errBuiltinExitStatus exitStatus
 
 func (e errBuiltinExitStatus) Error() string {
@@ -207,6 +213,22 @@ dispatch:
 	case ":", "true":
 	case "false":
 		exit.code = 1
+	case "let":
+		// Only with arguments which the parser doesn't take as expressions.
+		if len(args) == 0 {
+			return failf(1, "let: expression expected\n")
+		}
+		var val int
+		for _, arg := range args {
+			n, err := expand.ArithmString(r.ecfg, "let", arg)
+			if r.arithmErr(err) != nil {
+				exit = r.exit
+				exit.code = 1
+				return exit
+			}
+			val = n
+		}
+		exit.oneIf(val == 0)
 	case "help":
 		return r.runHelp(args)
 	case "jobs":
@@ -580,7 +602,7 @@ dispatch:
 	case "eval":
 		src := strings.Join(args, " ")
 		// Like bash, its lines count from the line of eval.
-		p := syntax.NewParser(syntax.StartLine(r.line))
+		p := newParser(syntax.StartLine(r.line))
 		file, err := p.Parse(strings.NewReader(src), "")
 		if err != nil {
 			r.syntaxErr("eval", "", err)
@@ -610,7 +632,7 @@ dispatch:
 			return failf(1, "source: %v\n", err)
 		}
 		defer f.Close()
-		p := syntax.NewParser()
+		p := newParser()
 		file, err := p.Parse(f, path)
 		if err != nil {
 			r.syntaxErr("source", args[0], err)
@@ -1175,7 +1197,7 @@ dispatch:
 			}
 
 			// TODO: parse any CallExpr perhaps, or even any Stmt
-			parser := syntax.NewParser()
+			parser := newParser()
 			var words []*syntax.Word
 			for w, err := range parser.WordsSeq(strings.NewReader(src)) {
 				if err != nil {

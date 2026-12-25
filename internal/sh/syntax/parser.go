@@ -502,15 +502,18 @@ func (p *Parser) Arithmetic(r io.Reader) (ArithmExpr, error) {
 	p.src = r
 	p.rune()
 	p.quote = arithmExpr
-	p.next()
-	expr := p.arithmExpr(false)
-	if p.err == nil && p.tok != _EOF {
-		var unexpected any = p.tok
-		if p.tok == _LitWord {
-			unexpected = p.val
+	expr := p.arithmOr(arithmEndEOF, func() (ArithmExpr, bool) {
+		p.next()
+		expr := p.arithmExpr(false)
+		if p.err == nil && p.tok != _EOF {
+			var unexpected any = p.tok
+			if p.tok == _LitWord {
+				unexpected = p.val
+			}
+			p.curErr("unexpected %#q after the arithmetic expression", unexpected)
 		}
-		p.curErr("unexpected %#q after the arithmetic expression", unexpected)
-	}
+		return expr, true
+	})
 	return expr, p.err
 }
 
@@ -571,6 +574,17 @@ type Parser struct {
 
 	keepComments bool
 	lang         LangVariant
+
+	arithmTexts bool // see [ArithmTexts]
+	arithmText  arithmTextState
+	arithmSeen  map[int64]arithmSeenKind // by offset
+
+	// marks counts the calls to [Parser.mark] which are open. kept has the
+	// input since the first of them which is no longer in [Parser.bs], where
+	// it goes on at keepFrom.
+	marks    int
+	kept     []byte
+	keepFrom uint
 
 	stopAt []byte
 
@@ -677,6 +691,7 @@ func (p *Parser) reset() {
 	p.zshBraceDepth, p.zshRbrace, p.zshSplit, p.zshKeptRbrace = 0, Pos{}, false, Pos{}
 	p.openNodes = 0
 	p.recoveredErrors = 0
+	p.arithmText, p.arithmSeen, p.marks = arithmTextState{}, nil, 0
 	p.heredocs, p.buriedHdocs = p.heredocs[:0], 0
 	p.hdocStops = nil
 	p.openBquotes = 0
@@ -815,9 +830,12 @@ const (
 	paramExpRepl
 	paramExpExp
 	arrayElems
+	// arithmTextQuote is the text of an arithmetic expression, which is like
+	// a double-quoted string; see [ArithmText].
+	arithmTextQuote
 
 	allKeepSpaces = runeByRune | paramExpRepl | dblQuotes | hdocBody |
-		hdocBodyTabs | paramExpExp | zshSubscript
+		hdocBodyTabs | paramExpExp | zshSubscript | arithmTextQuote
 	allRegTokens = noState | subCmd | subCmdBckquo | subCmdBraces |
 		hdocWord | switchCase | arrayElems | testExpr
 	allArithmExpr = arithmExpr | arithmExprLet | arithmExprCmd |
@@ -1455,13 +1473,16 @@ func (p *Parser) wordPart() WordPart {
 		left := p.tok
 		ar := &ArithmExp{Left: p.pos, Bracket: left == dollBrack}
 		old := p.preNested(arithmExpr)
-		p.next()
-		if p.got(hash) {
-			p.checkLang(ar.Pos(), LangMirBSDKorn, "unsigned expressions")
-			ar.Unsigned = true
-		}
-		ar.X = p.followArithm(left, ar.Left)
 		if ar.Bracket {
+			ar.X = p.arithmOr(arithmEndBrack, func() (ArithmExpr, bool) {
+				p.next()
+				ar.Unsigned = p.got(hash)
+				if ar.Unsigned {
+					p.checkLang(ar.Pos(), LangMirBSDKorn, "unsigned expressions")
+				}
+				x := p.followArithm(left, ar.Left)
+				return x, p.tok == rightBrack
+			})
 			if p.tok != rightBrack {
 				if p.recoverError() {
 					ar.Right = recoveredPos
@@ -1473,6 +1494,19 @@ func (p *Parser) wordPart() WordPart {
 			ar.Right = p.pos
 			p.next()
 		} else {
+			x, ok := p.dblParenExpr(left, ar.Left, &ar.Unsigned)
+			if !ok {
+				// It is $( (cmd); cmd) instead.
+				p.postNested(old)
+				cs := &CmdSubst{Left: ar.Left}
+				old := p.preNested(subCmd)
+				p.secondParen(posAddCol(ar.Left, 2))
+				cs.Stmts, cs.Last = p.stmtList()
+				p.postNested(old)
+				cs.Right = p.matched(cs.Left, dollParen, rightParen)
+				return cs
+			}
+			ar.X = x
 			ar.Right = p.arithmEnd(dollDblParen, ar.Left, old)
 		}
 		return ar
@@ -1832,12 +1866,25 @@ zshPrefixLoop:
 		pe.Slice = &Slice{}
 		colonPos := p.pos
 		p.quote = paramExpSlice
-		if p.next(); p.tok != colon {
-			pe.Slice.Offset = p.followArithm(colon, colonPos)
+		if p.r == '}' {
+			p.next()
+			p.followErrExp(colonPos, colon)
+		} else {
+			pe.Slice.Offset = p.arithmOr(arithmEndOffset, func() (ArithmExpr, bool) {
+				if p.next(); p.tok == colon {
+					return nil, true
+				}
+				x := p.followArithm(colon, colonPos)
+				return x, p.tok == colon || p.tok == rightBrace
+			})
 		}
 		colonPos = p.pos
-		if p.got(colon) {
-			pe.Slice.Length = p.followArithm(colon, colonPos)
+		if p.tok == colon {
+			pe.Slice.Length = p.arithmOr(arithmEndLength, func() (ArithmExpr, bool) {
+				p.next()
+				x := p.followArithm(colon, colonPos)
+				return x, p.tok == rightBrace
+			})
 		}
 		// Need to use a different matched style so arithm errors
 		// get reported correctly
@@ -2097,9 +2144,41 @@ func (p *Parser) eitherIndex() ArithmExpr {
 	if p.lang.in(LangZsh) {
 		return p.zshSubscript(lpos)
 	}
+	if p.arithmTexts && p.lang == LangBash {
+		// An empty subscript is an error once it is used, and a blank one
+		// is an index of zero, or an associative array key.
+		start := p.nextPos()
+		n := 0
+		for bs := p.bs[int(p.bsp)-p.w:]; n < len(bs) && (bs[n] == ' ' || bs[n] == '\t'); n++ {
+		}
+		if blank := p.bs[int(p.bsp)-p.w:]; n < len(blank) && blank[n] == ']' {
+			val := string(blank[:n])
+			for range n {
+				p.rune()
+			}
+			old := p.quote
+			p.quote = paramExpArithm
+			p.next()
+			p.quote = old
+			p.matchedArithm(lpos, leftBrack, rightBrack)
+			if val == "" {
+				return &ArithmText{ValuePos: start, ValueEnd: start}
+			}
+			return &Word{Parts: []WordPart{&Lit{ValuePos: start, ValueEnd: posAddCol(start, n), Value: val}}}
+		}
+	}
 	if p.lang.in(langBashLike) && p.subscriptNotArithm() {
 		// Like an associative array key such as h[foo.bar] or h[a b],
 		// which Bash only evaluates as arithmetic for an indexed array.
+		if p.arithmTexts {
+			x := p.arithmTextUntil(arithmEndBrack)
+			old := p.quote
+			p.quote = paramExpArithm
+			p.next()
+			p.quote = old
+			p.matchedArithm(lpos, leftBrack, rightBrack)
+			return x
+		}
 		old, oldDepth := p.quote, p.zshSubDepth
 		p.quote, p.zshSubDepth = zshSubscript, 0
 		p.next()
@@ -2847,12 +2926,20 @@ func (p *Parser) subshell(s *Stmt) {
 func (p *Parser) arithmExpCmd(s *Stmt) {
 	ar := &ArithmCmd{Left: p.pos}
 	old := p.preNested(arithmExprCmd)
-	p.next()
-	if p.got(hash) {
-		p.checkLang(ar.Pos(), LangMirBSDKorn, "unsigned expressions")
-		ar.Unsigned = true
+	x, ok := p.dblParenExpr(dblLeftParen, ar.Left, &ar.Unsigned)
+	if !ok {
+		// It is ( (cmd); cmd) instead.
+		p.postNested(old)
+		sub := &Subshell{Lparen: ar.Left}
+		old := p.preNested(subCmd)
+		p.secondParen(posAddCol(ar.Left, 1))
+		sub.Stmts, sub.Last = p.followStmts("(", sub.Lparen)
+		p.postNested(old)
+		sub.Rparen = p.matched(sub.Lparen, leftParen, rightParen)
+		s.Cmd = sub
+		return
 	}
-	ar.X = p.followArithm(dblLeftParen, ar.Left)
+	ar.X = x
 	ar.Right = p.arithmEnd(dblLeftParen, ar.Left, old)
 	s.Cmd = ar
 }
@@ -3096,14 +3183,29 @@ func (p *Parser) loop(ftok string, fpos Pos) Loop {
 	if p.tok == dblLeftParen {
 		cl := &CStyleLoop{Lparen: p.pos}
 		old := p.preNested(arithmExprCmd)
-		p.next()
-		cl.Init = p.arithmExpr(false)
-		if !p.got(dblSemicolon) {
-			p.follow(p.pos, "expr", semicolon)
-			cl.Cond = p.arithmExpr(false)
-			p.follow(p.pos, "expr", semicolon)
+		// Each expression starts after the current token.
+		expr := func(ends ...token) ArithmExpr {
+			x := p.arithmOr(arithmEndLoop, func() (ArithmExpr, bool) {
+				p.next()
+				x := p.arithmExpr(false)
+				return x, slices.Contains(ends, p.tok)
+			})
+			if x, ok := x.(*ArithmText); ok && len(x.Parts) == 0 {
+				return nil
+			}
+			return x
 		}
-		cl.Post = p.arithmExpr(false)
+		cl.Init = expr(semicolon, dblSemicolon)
+		if p.tok != dblSemicolon {
+			if p.tok != semicolon {
+				p.follow(p.pos, "expr", semicolon)
+			}
+			cl.Cond = expr(semicolon)
+			if p.tok != semicolon {
+				p.follow(p.pos, "expr", semicolon)
+			}
+		}
+		cl.Post = expr(rightParen)
 		cl.Rparen = p.arithmEnd(dblLeftParen, cl.Lparen, old)
 		p.got(semicolon)
 		p.got(_Newl)
@@ -3571,6 +3673,18 @@ func (p *Parser) coprocClause(s *Stmt) {
 
 func (p *Parser) letClause(s *Stmt) {
 	lc := &LetClause{Let: p.pos}
+	texts := p.arithmTexts && p.lang == LangBash
+	if texts {
+		mark := p.mark()
+		defer p.unmark()
+		defer func() {
+			// As let is an ordinary builtin, any words will do.
+			if !p.letIsPlain(lc) && p.rewind(mark) {
+				s.Cmd = nil
+				p.callExpr(s, p.wordOne(p.getLit()), false)
+			}
+		}()
+	}
 	old := p.preNested(arithmExprLet)
 	p.next()
 	for !p.stopToken() && !p.peekRedir() {
@@ -3585,6 +3699,33 @@ func (p *Parser) letClause(s *Stmt) {
 	}
 	p.postNested(old)
 	s.Cmd = lc
+}
+
+// letIsPlain reports whether the arguments of let were parsed, and don't
+// involve any quotes or expansions, which apply to them as to any words.
+func (p *Parser) letIsPlain(lc *LetClause) bool {
+	if p.err != nil || !p.stopToken() && !p.peekRedir() {
+		return false
+	}
+	plain := true
+	for _, x := range lc.Exprs {
+		Walk(x, func(node Node) bool {
+			switch node := node.(type) {
+			case *Lit:
+				plain = plain && !strings.Contains(node.Value, "\\")
+			case *ParamExp:
+				plain = plain && node.nakedIndex()
+			case *UnaryArithm:
+				if node.Op == Inc || node.Op == Dec { // not "++ x"
+					plain = plain && node.End().Offset()-node.Pos().Offset() == node.X.End().Offset()-node.X.Pos().Offset()+2
+				}
+			case *CmdSubst, *ArithmExp, *ProcSubst, *ExtGlob, *SglQuoted, *DblQuoted:
+				plain = false
+			}
+			return plain
+		})
+	}
+	return plain
 }
 
 func (p *Parser) bashFuncDecl(s *Stmt) {

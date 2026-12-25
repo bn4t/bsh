@@ -886,7 +886,7 @@ func (a *ArithmCmd) End() Pos { return posAddCol(a.Right, 2) }
 // ArithmExpr represents all nodes that form arithmetic expressions.
 //
 // These are [*BinaryArithm], [*UnaryArithm], [*ParenArithm], [*FlagsArithm],
-// [*CallArithm], and [*Word].
+// [*CallArithm], [*ArithmText], and [*Word].
 type ArithmExpr interface {
 	Node
 	arithmExprNode()

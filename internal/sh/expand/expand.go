@@ -105,6 +105,10 @@ type Config struct {
 	// ExtGlob corresponds to the shell option which allows using extended
 	// pattern matching features when performing pathname expansion (globbing).
 	ExtGlob bool
+
+	// Warn reports an error which doesn't fail the expansion, such as an
+	// empty subscript in an arithmetic expression. If nil, it is dropped.
+	Warn func(msg string)
 }
 
 // UnexpectedCommandError is returned if a command substitution is encountered
@@ -141,8 +145,11 @@ type expander struct {
 	fieldAlloc  [4]fieldPart
 	fieldsAlloc [4][]fieldPart
 
+	// arithmCmd is the name which arithmetic errors start with, if any.
+	arithmCmd string
+
 	// arithmRecursion counts the variables whose values are being
-	// evaluated as nested arithmetic expressions; see [expander.arithmValue].
+	// evaluated as nested arithmetic expressions; see [arithmEval.nested].
 	arithmRecursion int
 	// arithmParser parses those values and the subscripts of indirect
 	// expansions via [expander.parseArithm]. It is only allocated when
@@ -238,10 +245,14 @@ func (e *expander) release() {
 
 // parseArithm parses an arithmetic expression held in a string.
 func (e *expander) parseArithm(src string) (syntax.ArithmExpr, error) {
+	return e.parser().Arithmetic(strings.NewReader(src))
+}
+
+func (e *expander) parser() *syntax.Parser {
 	if e.arithmParser == nil {
-		e.arithmParser = syntax.NewParser()
+		e.arithmParser = syntax.NewParser(syntax.ArithmTexts(true))
 	}
-	return e.arithmParser.Arithmetic(strings.NewReader(src))
+	return e.arithmParser
 }
 
 // readDir2 uses [Config.ReadDir2], falling back to [Config.ReadDir].
@@ -1051,7 +1062,7 @@ func (e *expander) arithmExpansion(ae *syntax.ArithmExp) (string, error) {
 	if ae.Unsigned { // mksh's $((# expr))
 		return "", internal.Fatalf("unsupported")
 	}
-	n, err := e.arithmExp(ae.X)
+	n, err := e.arithmExp("", ae.X)
 	if err != nil {
 		return "", err
 	}
@@ -1220,7 +1231,11 @@ func (e *expander) wordFields(wps []syntax.WordPart) ([][]fieldPart, error) {
 			if err != nil {
 				return nil, err
 			}
-			if elems, ok := e.unquotedElemFields(wp, p); ok {
+			elems, ok, err := e.unquotedElemFields(wp, p)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
 				// Unquoted "*" or "@" expansions produce one field per
 				// element; joining and re-splitting them would lose
 				// fields when IFS is empty.
@@ -1310,21 +1325,24 @@ func appendUnescaped(parts []fieldPart, s string) ([]fieldPart, string) {
 // listElems returns the elements of a "*" or "@" expansion of a list, like
 // $@ or ${arr[*]}, with star set for the "*" forms which join into a single
 // field when quoted. ok is false for any other parameter expansion.
-func (e *expander) listElems(pe *syntax.ParamExp, p param) (elems []string, star, ok bool) {
+func (e *expander) listElems(pe *syntax.ParamExp, p param) (elems []string, star, ok bool, err error) {
 	switch p.name {
 	case "*", "@":
-		return e.sliceElems(pe, p.vr.List, nil, true), p.name == "*", true
+		elems, err = e.sliceElems(pe, p.vr.List, nil, true, false)
+		return elems, p.name == "*", true, err
 	}
 	switch lit := nodeLit(p.index); lit {
 	case "@", "*":
 		switch vr := p.vr; vr.Kind {
 		case Indexed:
-			return e.sliceElems(pe, vr.List, vr.Indexes, false), lit == "*", true
+			elems, err = e.sliceElems(pe, vr.List, vr.Indexes, false, false)
+			return elems, lit == "*", true, err
 		case Associative:
-			return vr.assocVals(), lit == "*", true
+			elems, err = e.sliceElems(pe, vr.assocVals(), nil, false, true)
+			return elems, lit == "*", true, err
 		}
 	}
-	return nil, false, false
+	return nil, false, false, nil
 }
 
 // colonTilde returns the index of the first tilde in an unquoted literal
@@ -1357,15 +1375,15 @@ func (e *expander) appendDblQuoted(field []fieldPart, wps []syntax.WordPart) ([]
 // unquotedElemFields returns the elements of an unquoted "*" or "@" list
 // expansion like $* or ${foo[@]}, given its resolved parameter;
 // ok is false for any other expansion.
-func (e *expander) unquotedElemFields(pe *syntax.ParamExp, p param) (elems []string, ok bool) {
+func (e *expander) unquotedElemFields(pe *syntax.ParamExp, p param) (elems []string, ok bool, err error) {
 	if !mayExpandList(pe) || pe.Length || pe.Width || pe.IsSet || pe.Repl != nil || pe.Exp != nil {
-		return nil, false
+		return nil, false, nil
 	}
 	if namesExp(pe) {
-		return nil, false
+		return nil, false, nil
 	}
-	elems, _, ok = e.listElems(pe, p)
-	return elems, ok
+	elems, _, ok, err = e.listElems(pe, p)
+	return elems, ok, err
 }
 
 // quotedElemFields returns the list of elements resulting from a quoted
@@ -1395,7 +1413,10 @@ func (e *expander) quotedElemFields(pe *syntax.ParamExp, p param) (elems []strin
 		}
 		return nil, false, nil
 	}
-	elems, star, ok := e.listElems(pe, p)
+	elems, star, ok, err := e.listElems(pe, p)
+	if err != nil {
+		return nil, false, err
+	}
 	if !ok {
 		if nodeLit(p.index) == "@" && !overridingUnset(pe) && !p.vr.IsSet() {
 			// An unset "${name[@]}" produces zero fields, like an empty array.
@@ -1450,49 +1471,64 @@ func slicePos(n, size int) int {
 	return n
 }
 
-// sliceElems applies ${var:offset:length} slicing to a list of elements.
+// sliceElems applies ${var:offset:length} slicing to a list of elements,
+// whose indexes are given if they aren't consecutive ones from zero.
+// The elements of an associative array count from one, and zero is the same.
+//
 // When positional is true, $0 is prepended to the list before slicing.
 // In bash, positional parameter offsets ($@ and $*) are 1-based and
 // offset 0 includes $0 (the shell or script name). Negative offsets
 // count from $# + 1, so $0 is reachable via large enough negative values.
-// A non-nil indexes records the index of each element in a sparse array;
-// see [Variable.Indexes].
-func (e *expander) sliceElems(pe *syntax.ParamExp, elems []string, indexes []int, positional bool) []string {
-	if pe.Slice == nil {
-		return elems
+func (e *expander) sliceElems(pe *syntax.ParamExp, elems []string, indexes []int, positional, assoc bool) ([]string, error) {
+	if pe.Slice == nil || !positional && len(elems) == 0 {
+		return elems, nil
 	}
 	if positional {
 		elems = append([]string{e.Env.Get("0").Str}, elems...)
 	}
 	if pe.Slice.Offset != nil {
-		offset, err := e.evalArithm(pe.Slice.Offset)
+		offset, err := e.arithmExp(sliceName(pe), pe.Slice.Offset)
 		if err != nil {
-			return elems
+			return nil, err
 		}
+		size := len(elems)
 		if len(indexes) > 0 {
-			// Sparse arrays slice by index: a negative offset counts
-			// from one past the maximum index, and the result begins
+			// Sparse arrays slice by index: the result begins
 			// with the first element whose index is at least the offset.
-			if offset < 0 {
-				offset += indexes[len(indexes)-1] + 1
-				if offset < 0 {
-					offset = indexes[len(indexes)-1] + 1
-				}
-			}
-			pos, _ := slices.BinarySearch(indexes, offset)
-			elems = elems[pos:]
-		} else {
-			elems = elems[slicePos(offset, len(elems)):]
+			size = indexes[len(indexes)-1] + 1
 		}
+		if assoc {
+			size++ // counting from one
+		}
+		if offset < 0 {
+			offset += size
+		}
+		if offset < 0 || offset > size || offset == size && !positional {
+			return nil, nil // like Bash, the length is not evaluated
+		}
+		switch {
+		case len(indexes) > 0:
+			offset, _ = slices.BinarySearch(indexes, offset)
+		case assoc:
+			offset = max(offset-1, 0)
+		}
+		elems = elems[offset:]
 	}
 	if pe.Slice.Length != nil {
-		length, err := e.evalArithm(pe.Slice.Length)
+		length, err := e.arithmExp(sliceName(pe), pe.Slice.Length)
 		if err != nil {
-			return elems
+			return nil, err
 		}
-		elems = elems[:slicePos(length, len(elems))]
+		if length < 0 {
+			return nil, negativeSliceError(length)
+		}
+		elems = elems[:min(length, len(elems))]
 	}
-	return elems
+	return elems, nil
+}
+
+func negativeSliceError(length int) error {
+	return internal.Fatalf("%d: substring expression < 0", length)
 }
 
 // expandUser expands a tilde prefix at the start of an unquoted literal,

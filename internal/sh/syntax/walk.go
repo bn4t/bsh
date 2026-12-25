@@ -124,6 +124,8 @@ func Walk(node Node, f func(Node) bool) {
 		Walk(node.X, f)
 	case *ArithmCmd:
 		Walk(node.X, f)
+	case *ArithmText:
+		walkList(node.Parts, f)
 	case *BinaryArithm:
 		Walk(node.X, f)
 		Walk(node.Y, f)

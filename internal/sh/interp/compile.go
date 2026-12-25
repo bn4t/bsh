@@ -483,7 +483,7 @@ func (c *compiler) sideArithm(expr syntax.ArithmExpr) sideInt {
 	return sideInt{fast: c.arithmCmd(expr), slow: func(r *Runner) (int64, bool) {
 		var n int
 		var err error
-		r.interpreted(func() { n, err = r.arithm(expr) })
+		r.interpreted(func() { n, err = r.arithm("((", expr) })
 		return int64(n), err == nil
 	}}
 }
@@ -1017,7 +1017,7 @@ func (r *Runner) setElemSym(s *symbol, sub *subscript, val string, add bool) boo
 			return false
 		}
 		key, ok := sub.key.str(r)
-		if !ok {
+		if !ok || key == "" {
 			return false
 		}
 		if add {

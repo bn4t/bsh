@@ -336,7 +336,7 @@ func (r *Runner) runTrap(ctx context.Context, callback, name string) {
 	if callback == "" || r.handlingTrap {
 		return // don't recurse, as that could lead to cycles
 	}
-	file, err := syntax.NewParser().Parse(strings.NewReader(callback), name+" trap")
+	file, err := newParser().Parse(strings.NewReader(callback), name+" trap")
 	if err != nil {
 		r.errf("trap: %v\n", err)
 		return

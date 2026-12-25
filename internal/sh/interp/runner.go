@@ -75,7 +75,8 @@ func (cw *cmdSubstWriter) write(fn func(io.Writer) (int, error)) (int, error) {
 func (r *Runner) fillExpandConfig(ctx context.Context) {
 	r.ectx = ctx
 	r.ecfg = &expand.Config{
-		Env: expandEnv{r},
+		Env:  expandEnv{r},
+		Warn: func(msg string) { r.errf("%s\n", msg) },
 		CmdSubst: func(w io.Writer, cs *syntax.CmdSubst) error {
 			r.reportBgStart(0) // runs arbitrary shell code
 			if nw, ok := w.(internal.NestingWriter); ok {
@@ -248,10 +249,15 @@ func (r *Runner) expandErr(err error) {
 	}
 }
 
-// arithm evaluates an arithmetic expression, reporting any error, which is
-// returned too.
-func (r *Runner) arithm(expr syntax.ArithmExpr) (int, error) {
-	n, err := expand.Arithm(r.ecfg, expr)
+// arithm evaluates the expression of an arithmetic command, which is either
+// "((" or "let", reporting any error, which is returned too.
+func (r *Runner) arithm(cmd string, expr syntax.ArithmExpr) (int, error) {
+	n, err := expand.ArithmCommand(r.ecfg, cmd, expr)
+	return n, r.arithmErr(err)
+}
+
+// arithmErr reports an error of an arithmetic command, if any.
+func (r *Runner) arithmErr(err error) error {
 	_, expandErr := errors.AsType[internal.ArithmExpandError](err)
 	_, fatal := errors.AsType[internal.FatalError](err)
 	if expandErr || fatal {
@@ -264,7 +270,7 @@ func (r *Runner) arithm(expr syntax.ArithmExpr) (int, error) {
 		r.errf("%v\n", err)
 		r.exit.code = 1
 	}
-	return n, err
+	return err
 }
 
 // subscript evaluates the subscript of an indexed array element, like i+1
@@ -861,7 +867,7 @@ func (r *Runner) cmd(ctx context.Context, cm syntax.Command) {
 			r.unsupported()
 			break
 		}
-		n, _ := r.arithm(cm.X)
+		n, _ := r.arithm("((", cm.X)
 		r.exit.oneIf(n == 0)
 	case *syntax.TestClause:
 		if r.bashTest(ctx, cm.X, false) == "" && r.exit.ok() {
@@ -1180,7 +1186,7 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 			}
 		case *syntax.CStyleLoop:
 			if y.Init != nil {
-				if _, err := r.arithm(y.Init); err != nil {
+				if _, err := r.arithm("((", y.Init); err != nil {
 					break
 				}
 			}
@@ -1189,7 +1195,7 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 					break
 				}
 				if y.Cond != nil {
-					if n, err := r.arithm(y.Cond); n == 0 || err != nil {
+					if n, err := r.arithm("((", y.Cond); n == 0 || err != nil {
 						break
 					}
 				}
@@ -1197,7 +1203,7 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 					break
 				}
 				if y.Post != nil {
-					if _, err := r.arithm(y.Post); err != nil {
+					if _, err := r.arithm("((", y.Post); err != nil {
 						break
 					}
 				}
@@ -1223,7 +1229,7 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 		var val int
 		for _, expr := range cm.Exprs {
 			var err error
-			if val, err = r.arithm(expr); err != nil {
+			if val, err = r.arithm("let", expr); err != nil {
 				break // like Bash, stop at the first error
 			}
 		}

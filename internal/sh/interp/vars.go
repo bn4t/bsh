@@ -21,7 +21,6 @@ import (
 
 	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/internal"
-	"github.com/bn4t/bsh/internal/sh/internal/arithm"
 	"github.com/bn4t/bsh/internal/sh/syntax"
 )
 
@@ -734,10 +733,10 @@ func (r *Runner) setElemString(name, sub, value string) error {
 	}
 	as := &syntax.Assign{Name: &syntax.Lit{Value: name}, Value: quoted(value)}
 	prev := r.lookupVar(name)
-	if _, vr := r.resolveName(name); vr.Kind == expand.Associative {
+	if _, vr := r.resolveName(name); vr.Kind == expand.Associative && sub != "" {
 		as.Index = quoted(sub)
 	} else {
-		expr, err := syntax.NewParser().Arithmetic(strings.NewReader(sub))
+		expr, err := newParser().Arithmetic(strings.NewReader(sub))
 		if err != nil || expr == nil {
 			return r.failVar("%s[%s]: bad array subscript", name, sub)
 		}
@@ -765,7 +764,7 @@ func (r *Runner) lookupElem(name, sub string) (string, bool) {
 		}
 		v, ok := vr.Map[sub]
 		return v, ok
-	case expand.Indexed, expand.String:
+	case expand.Unknown, expand.Indexed, expand.String:
 		list, indexes := indexedElems(vr)
 		if sub == "@" || sub == "*" {
 			if len(list) == 0 {
@@ -773,7 +772,7 @@ func (r *Runner) lookupElem(name, sub string) (string, bool) {
 			}
 			return list[0], true
 		}
-		expr, err := syntax.NewParser().Arithmetic(strings.NewReader(sub))
+		expr, err := newParser().Arithmetic(strings.NewReader(sub))
 		if err != nil || expr == nil {
 			return "", false
 		}
@@ -783,6 +782,7 @@ func (r *Runner) lookupElem(name, sub string) (string, bool) {
 		}
 		k, ok := internal.IndexedAbs(list, indexes, i)
 		if !ok {
+			r.errf("%s: bad array subscript\n", name)
 			return "", false
 		}
 		return internal.IndexedElem(list, indexes, k)
@@ -918,7 +918,7 @@ func (r *Runner) unsetElem(name, sub string) error {
 		if sub == "@" || sub == "*" {
 			return r.delVar(name)
 		}
-		expr, err := syntax.NewParser().Arithmetic(strings.NewReader(sub))
+		expr, err := newParser().Arithmetic(strings.NewReader(sub))
 		if err != nil {
 			return r.failVar("unset: %s[%s]: bad array subscript", name, sub)
 		}
@@ -1148,14 +1148,14 @@ func (r *Runner) assignInPlace(name string, prev expand.Variable, as *syntax.Ass
 		index, key, old := 0, "0", ""
 		if assoc {
 			if as.Index != nil {
-				if key = r.assocKey(as.Index); abandoned() {
+				if key = r.assignKey(name, as.Index); abandoned() {
 					return true, errAbandoned
 				}
 			}
 			old = prev.Map[key]
 		} else {
 			if as.Index != nil {
-				i, err := r.subscript(as.Index)
+				i, err := r.assignIndex(name, as.Index)
 				if err != nil {
 					return true, err
 				}
@@ -1239,7 +1239,35 @@ func (r *Runner) setFunc(name string, body *syntax.Stmt) {
 
 // assocKey expands an associative array subscript into its key.
 func (r *Runner) assocKey(index syntax.ArithmExpr) string {
-	return r.literal(arithm.Word(index))
+	key, err := expand.AssocKey(r.ecfg, index)
+	r.expandErr(err)
+	return key
+}
+
+// assignKey is like assocKey for an assignment to the element of the array
+// called name. Like in Bash, an empty key abandons the current commands.
+func (r *Runner) assignKey(name string, index syntax.ArithmExpr) string {
+	key := r.assocKey(index)
+	if key == "" && !r.exit.exiting {
+		r.badSubscript(name, index)
+	}
+	return key
+}
+
+// assignIndex is like assignKey for the subscript of an indexed array.
+func (r *Runner) assignIndex(name string, index syntax.ArithmExpr) (int, error) {
+	if text, ok := index.(*syntax.ArithmText); ok && len(text.Parts) == 0 {
+		return 0, r.badSubscript(name, index)
+	}
+	return r.subscript(index)
+}
+
+func (r *Runner) badSubscript(name string, index syntax.ArithmExpr) error {
+	var sb strings.Builder
+	syntax.NewPrinter().Print(&sb, index)
+	err := internal.Fatalf("%s[%s]: bad array subscript", name, sb.String())
+	r.expandErr(err)
+	return err
 }
 
 func stringIndex(index syntax.ArithmExpr) bool {
@@ -1347,7 +1375,7 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 	case prev.Kind == expand.Associative:
 		key := "0"
 		if as.Index != nil {
-			if key = r.assocKey(as.Index); abandoned() {
+			if key = r.assignKey(name, as.Index); abandoned() {
 				return name, prev, errAbandoned
 			}
 		}
@@ -1365,7 +1393,7 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 		list, indexes := indexedElems(prev)
 		k := 0
 		if as.Index != nil {
-			i, err := r.subscript(as.Index)
+			i, err := r.assignIndex(name, as.Index)
 			if err != nil {
 				return name, prev, err
 			}
@@ -1441,7 +1469,11 @@ func (r *Runner) assignArray(name string, prev expand.Variable, as *syntax.Assig
 				if elem.Index == nil {
 					return prev, r.failVar("%s: %s: must use subscript when assigning associative array", name, r.literal(elem.Value))
 				}
-				amap[r.assocKey(elem.Index)] = r.assignWord(elem.Value)
+				key := r.assignKey("", elem.Index)
+				if abandoned() {
+					return prev, errAbandoned
+				}
+				amap[key] = r.assignWord(elem.Value)
 				if abandoned() {
 					return prev, errAbandoned
 				}
@@ -1466,7 +1498,7 @@ func (r *Runner) assignArray(name string, prev expand.Variable, as *syntax.Assig
 	for _, elem := range elems {
 		if elem.Index != nil {
 			// Index resets our index with a literal value.
-			i, err := r.subscript(elem.Index)
+			i, err := r.assignIndex("", elem.Index)
 			if err != nil {
 				return prev, err
 			}
@@ -1511,13 +1543,9 @@ func (r *Runner) applyAttrs(vr expand.Variable) (expand.Variable, error) {
 			if strings.TrimSpace(s) == "" {
 				return "0", nil
 			}
-			expr, err := syntax.NewParser().Arithmetic(strings.NewReader(s))
+			n, err := expand.ArithmString(r.ecfg, "", s)
 			if err != nil {
-				return "", err
-			}
-			n, err := expand.Arithm(r.ecfg, expr)
-			if err != nil {
-				return "", err
+				return "", internal.Fatal(err)
 			}
 			return strconv.Itoa(n), nil
 		case vr.Lower:

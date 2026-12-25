@@ -186,6 +186,9 @@ func (p *Printer) Print(w io.Writer, node Node) error {
 	case *Assign:
 		p.line = node.Pos().Line()
 		p.assigns([]*Assign{node})
+	case ArithmExpr:
+		p.line = node.Pos().Line()
+		p.arithmExpr(node, false, false)
 	default:
 		return fmt.Errorf("unsupported node type: %T", node)
 	}
@@ -1098,6 +1101,9 @@ func (p *Printer) paramExp(pe *ParamExp) {
 		saved := p.escapeArithmNewlines
 		p.escapeArithmNewlines = true
 		p.w.WriteByte(':')
+		if _, ok := pe.Slice.Offset.(*ArithmText); ok {
+			p.w.WriteByte(' ') // as it may start with a minus, or be empty
+		}
 		p.arithmExpr(pe.Slice.Offset, true, true)
 		if pe.Slice.Length != nil {
 			p.w.WriteByte(':')
@@ -1263,6 +1269,14 @@ func (p *Printer) arithmExprRecurse(expr ArithmExpr, compact, spacePlusMinus boo
 	switch expr := expr.(type) {
 	case *Word:
 		p.word(expr)
+	case *ArithmText:
+		for _, wp := range expr.Parts {
+			if lit, ok := wp.(*Lit); ok {
+				p.writeLit(lit.Value)
+			} else {
+				p.wordPart(wp, nil)
+			}
+		}
 	case *BinaryArithm:
 		if compact {
 			p.arithmExprRecurse(expr.X, compact, spacePlusMinus)

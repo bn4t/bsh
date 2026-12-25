@@ -312,7 +312,7 @@ func runScriptENOEXEC(ctx context.Context, hc HandlerContext, killTimeout time.D
 		fmt.Fprintf(hc.Stderr, "%s%s: cannot execute binary file\n", hc.ErrorPrefix(), args[0])
 		return ExitStatus(126)
 	}
-	file, err := syntax.NewParser().Parse(bytes.NewReader(b), args[0])
+	file, err := newParser().Parse(bytes.NewReader(b), args[0])
 	if err != nil {
 		fmt.Fprintln(hc.Stderr, err)
 		return ExitStatus(2) // like Bash with a syntax error

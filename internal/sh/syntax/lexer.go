@@ -186,9 +186,10 @@ func (p *Parser) fill() (n int) {
 		// If we decided to stop for any reason, do not bother reading either.
 		return 0
 	}
+	p.keep()
 	p.offs += int64(p.bsp)
 	left := len(p.bs) - int(p.bsp)
-	copy(p.readBuf[:left], p.readBuf[p.bsp:])
+	copy(p.readBuf[:left], p.bs[p.bsp:]) // not always in readBuf; see [Parser.rewind]
 readAgain:
 	n, err := 0, p.readErr
 	if err == nil {
@@ -246,6 +247,15 @@ func (p *Parser) nextKeepSpaces() {
 			p.tok = rightBrack
 		default:
 			p.advanceLitZshSubscript(r)
+		}
+	case arithmTextQuote:
+		switch {
+		case p.arithmText.ends(r):
+			p.tok = illegalTok
+		case r == '`', r == '$', r == '"' && !p.arithmText.sglQuoted:
+			p.tok = p.dqToken(r)
+		default:
+			p.advanceLitArithmText(r)
 		}
 	case hdocBody, hdocBodyTabs:
 		switch r {

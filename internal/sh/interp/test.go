@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/bn4t/bsh/internal/term"
@@ -65,6 +66,22 @@ func (r *Runner) bashTest(ctx context.Context, expr syntax.TestExpr, classic boo
 					return ""
 				}
 			}
+		} else if x.Op >= syntax.TsEql && x.Op <= syntax.TsGtr {
+			var nums [2]int
+			for i, s := range [...]string{left, right} {
+				if plainInt(s) {
+					nums[i], _ = strconv.Atoi(s)
+					continue
+				}
+				var err error
+				if nums[i], err = expand.ArithmString(r.ecfg, "[[", s); err != nil {
+					code := r.exit.code
+					r.arithmErr(err)
+					r.exit.code = code // the test is false, but may go on
+					return ""
+				}
+			}
+			left, right = strconv.Itoa(nums[0]), strconv.Itoa(nums[1])
 		}
 		if r.binTest(ctx, x.Op, left, right) {
 			return "1"

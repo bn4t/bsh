@@ -190,6 +190,18 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 			}}
 		}
 		if fn := binaryInt(expr.Op, x, y); fn != nil {
+			if word := expand.ArithmJoinsMinus(expr); word != nil {
+				first := c.arithm(word)
+				if first == nil {
+					return nil
+				}
+				return &intExpr{fn: func(r *Runner) (int64, bool) {
+					if n, ok := first.get(r); !ok || n < 0 {
+						return 0, false
+					}
+					return fn(r)
+				}}
+			}
 			return &intExpr{fn: fn}
 		}
 	}
@@ -380,13 +392,13 @@ func binaryInt(op syntax.BinAritOperator, x, y *intExpr) intFunc {
 		return func(r *Runner) (int64, bool) {
 			m, ok := x.get(r)
 			n, ok2 := y.get(r)
-			return m << uint(n), ok && ok2
+			return m << (uint(n) & 63), ok && ok2
 		}
 	case syntax.Shr:
 		return func(r *Runner) (int64, bool) {
 			m, ok := x.get(r)
 			n, ok2 := y.get(r)
-			return m >> uint(n), ok && ok2
+			return m >> (uint(n) & 63), ok && ok2
 		}
 	case syntax.AndArit:
 		return func(r *Runner) (int64, bool) {
@@ -862,6 +874,9 @@ func (c *compiler) subscript(index syntax.ArithmExpr) subscript {
 			return subscript{}
 		}
 	}
+	if _, ok := index.(*syntax.ArithmText); ok {
+		return subscript{}
+	}
 	return subscript{index: c.arithm(index), key: c.word(arithm.Word(index), false)}
 }
 
@@ -906,7 +921,9 @@ func (c *compiler) elem(name string, index syntax.ArithmExpr) (wordPart, bool) {
 			base := len(r.codeBuf)
 			ok := sub.key.add(r)
 			if ok {
-				str, found = vr.Map[string(r.codeBuf[base:])]
+				key := r.codeBuf[base:]
+				str, found = vr.Map[string(key)]
+				ok = len(key) > 0 // or else it is an error in arithmetic
 			}
 			r.cutCodeBuf(base)
 			if !ok {
@@ -948,6 +965,9 @@ func (c *compiler) slice(slice *syntax.Slice, base wordPart) (wordPart, bool) {
 			n, ok := length.get(r)
 			if !ok {
 				return "", false
+			}
+			if int(n) < -len(str) {
+				return "", false // an error
 			}
 			str = str[:expand.SlicePos(int(n), len(str))]
 		}

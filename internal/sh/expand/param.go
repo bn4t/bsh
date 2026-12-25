@@ -4,6 +4,7 @@
 package expand
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -25,8 +26,17 @@ func nodeLit(node syntax.Node) string {
 	return ""
 }
 
-// assocKey expands an associative array subscript into its key.
+// AssocKey expands an associative array subscript into its key.
+func AssocKey(cfg *Config, idx syntax.ArithmExpr) (string, error) {
+	e := newExpander(cfg)
+	defer e.release()
+	return e.assocKey(idx)
+}
+
 func (e *expander) assocKey(idx syntax.ArithmExpr) (string, error) {
+	if text, ok := idx.(*syntax.ArithmText); ok {
+		return e.arithmTextKey(text.Parts)
+	}
 	return e.literal(arithm.Word(idx))
 }
 
@@ -170,6 +180,9 @@ func (e *expander) resolveParam(pe *syntax.ParamExp) (param, error) {
 	if unsupportedParam(pe) {
 		return param{}, fmt.Errorf("unsupported")
 	}
+	if text, ok := pe.Index.(*syntax.ArithmText); ok && len(text.Parts) == 0 {
+		return param{}, internal.Fatalf("%s: bad substitution", nodeSource(pe))
+	}
 	p := e.lookupParam(pe, pe.Param.Value, pe.Index)
 	if !indirectExp(pe) {
 		return p, nil
@@ -180,7 +193,7 @@ func (e *expander) resolveParam(pe *syntax.ParamExp) (param, error) {
 		p.index = nil
 		return p, nil
 	}
-	str, set, err := e.varInd(p.vr, p.index)
+	str, set, err := e.varInd(p.name, p.vr, p.index)
 	if err != nil {
 		return p, err
 	}
@@ -202,6 +215,8 @@ func (e *expander) resolveParam(pe *syntax.ParamExp) (param, error) {
 	}
 	var index syntax.ArithmExpr
 	switch {
+	case sub == "" && name != str: // like a[]
+		return p, internal.Fatalf("%s: invalid variable name", str)
 	case sub == "":
 	case sub == "@":
 		index = indexAt
@@ -306,14 +321,18 @@ func (e *expander) operandWord(pe *syntax.ParamExp, p *param) (*syntax.Word, boo
 		return nil, false, nil
 	}
 	var set, null bool
-	if elems, star, ok := e.listElems(pe, *p); ok {
+	elems, star, isList, err := e.listElems(pe, *p)
+	if err != nil {
+		return nil, false, err
+	}
+	if isList {
 		set = len(elems) > 0
 		// Only the operators with a colon test for null.
 		if op := pe.Exp.Op; op == syntax.AlternateUnsetOrNull || op == syntax.DefaultUnsetOrNull {
 			null = e.joinsNull(elems, star)
 		}
 	} else {
-		str, isSet, err := e.varInd(p.vr, p.index)
+		str, isSet, err := e.varInd(p.name, p.vr, p.index)
 		if err != nil {
 			return nil, false, err
 		}
@@ -353,34 +372,28 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 		}
 	}
 
-	var sliceOffset, sliceLen int
-	if pe.Slice != nil && vr.IsSet() {
-		// Like Bash, the offset and length of an unset variable are
-		// not evaluated.
-		if pe.Slice.Offset != nil {
-			sliceOffset, err = e.arithmExp(pe.Slice.Offset)
-			if err != nil {
-				return "", err
-			}
-		}
-		if pe.Slice.Length != nil {
-			sliceLen, err = e.arithmExp(pe.Slice.Length)
-			if err != nil {
-				return "", err
-			}
-		}
-	}
-
 	var str string
 	var set bool
-	elems, _, isList := e.listElems(pe, p)
+	elems, _, isList, err := e.listElems(pe, p)
+	if err != nil {
+		return "", err
+	}
 	if isList {
 		// Like Bash, a list is set when it has any elements,
 		// so that ${a[@]-x} works on an empty array.
 		set = len(elems) > 0
 	} else {
-		str, set, err = e.varInd(vr, index)
-		if err != nil {
+		if pe.Length && index != nil && !listIndex(index) && vr.Kind == Indexed {
+			// Unlike ${a[-9]}, ${#a[-9]} is an error.
+			i, err := e.subscript(index)
+			if err != nil {
+				return "", err
+			}
+			if _, ok := internal.IndexedAbs(vr.List, vr.Indexes, i); !ok {
+				return "", internal.Fatalf("[%d]: bad array subscript", i)
+			}
+			str, set = vr.indexedVal(i)
+		} else if str, set, err = e.varInd(name, vr, index); err != nil {
 			return "", err
 		}
 		// Like Bash, an unset element is unbound too,
@@ -418,15 +431,10 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 		return join(strs)
 	case pe.Slice != nil:
 		if !isList {
-			// The offset and length are in characters, not bytes.
-			rs := []rune(str)
-			if pe.Slice.Offset != nil {
-				rs = rs[slicePos(sliceOffset, len(rs)):]
+			if !set {
+				return str, nil // the offset and length are not evaluated
 			}
-			if pe.Slice.Length != nil {
-				rs = rs[:slicePos(sliceLen, len(rs))]
-			}
-			return string(rs), nil
+			return e.sliceString(pe, str)
 		} // else, elems are already sliced
 	case pe.Repl != nil:
 		elems, err := e.replaceElems(pe.Repl, elems)
@@ -888,7 +896,7 @@ func (e *expander) caseConvElems(op syntax.ParExpOperator, arg string, elems []s
 // varInd expands an indexed variable expansion like ${a[i]}, also reporting
 // whether the resulting element is set, which may be false for missing array
 // elements such as the holes in a sparse array.
-func (e *expander) varInd(vr Variable, idx syntax.ArithmExpr) (string, bool, error) {
+func (e *expander) varInd(name string, vr Variable, idx syntax.ArithmExpr) (string, bool, error) {
 	if idx == nil {
 		switch vr.Kind {
 		case Indexed:
@@ -902,28 +910,36 @@ func (e *expander) varInd(vr Variable, idx syntax.ArithmExpr) (string, bool, err
 		return vr.String(), vr.IsSet(), nil
 	}
 	switch vr.Kind {
-	case String:
+	case Unknown, String, Indexed:
 		if listIndex(idx) {
+			if vr.Kind == Indexed {
+				return strings.Join(vr.List, " "), vr.IsSet(), nil
+			}
 			return vr.Str, vr.IsSet(), nil
-		}
-		n, err := e.subscript(idx)
-		if err != nil {
-			return "", false, err
-		}
-		if n == 0 {
-			return vr.Str, vr.IsSet(), nil
-		}
-	case Indexed:
-		if listIndex(idx) {
-			return strings.Join(vr.List, " "), vr.IsSet(), nil
 		}
 		i, err := e.subscript(idx)
 		if err != nil {
 			return "", false, err
 		}
+		if _, ok := idx.(*syntax.Word); !ok && vr.Kind == Indexed {
+			// The subscript may have changed the array, like ${a[a[1]=2]}.
+			if _, now := e.Env.Get(name).Resolve(e.Env); now.Kind == Indexed {
+				vr = now
+			}
+		}
+		if vr.Kind != Indexed {
+			if i == 0 {
+				return vr.Str, vr.IsSet(), nil
+			}
+			if i < 0 {
+				e.arithmWarn("%s: bad array subscript", name)
+			}
+			return "", false, nil
+		}
 		i, ok := internal.IndexedAbs(vr.List, vr.Indexes, i)
 		if !ok {
-			return "", false, fmt.Errorf("negative array index")
+			e.arithmWarn("%s: bad array subscript", name)
+			return "", false, nil
 		}
 		if str, ok := vr.indexedVal(i); ok {
 			return str, true, nil
@@ -932,6 +948,10 @@ func (e *expander) varInd(vr Variable, idx syntax.ArithmExpr) (string, bool, err
 		val, err := e.assocKey(idx)
 		if err != nil {
 			return "", false, err
+		}
+		if val == "" {
+			e.arithmWarn("%s: bad array subscript", name)
+			return "", false, nil
 		}
 		str, ok := vr.Map[val]
 		return str, ok, nil
@@ -946,14 +966,10 @@ func (e *expander) assignElem(name string, vr Variable, idx syntax.ArithmExpr, v
 	if specialParam(name) {
 		return internal.Fatalf("$%s: cannot assign in this way", name)
 	}
-	wenv, ok := e.Env.(WriteEnviron)
-	if !ok {
+	if _, ok := e.Env.(WriteEnviron); !ok {
 		return fmt.Errorf("environment is read-only")
 	}
-	if name == "IFS" {
-		e.ifs() // setting an element only affects later expansions
-	}
-	arrayWise := listIndex(idx)
+	arrayWise := idx != nil && listIndex(idx)
 	if arrayWise {
 		// ${a[@]=val} assigns the element at index zero.
 		idx = nil
@@ -962,15 +978,51 @@ func (e *expander) assignElem(name string, vr Variable, idx syntax.ArithmExpr, v
 		// A plain scalar assignment like ${x=val}.
 		return e.envSet(name, val)
 	}
+	i, key := 0, "0"
+	if idx != nil {
+		var err error
+		if vr.Kind == Associative {
+			key, err = e.assocKey(idx)
+		} else {
+			i, err = e.subscript(idx)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if vr.Kind == Associative && key == "" {
+		return internal.Fatalf("%s[%s]: bad array subscript", name, nodeSource(idx))
+	}
+	err := e.setElem(name, vr, i, key, val)
+	if errors.Is(err, errNegativeIndex) {
+		err = internal.Fatalf("%s[%s]: bad array subscript", name, nodeSource(idx))
+	}
+	return err
+}
+
+// nodeSource returns the source of a node, for errors.
+func nodeSource(node syntax.Node) string {
+	var sb strings.Builder
+	if err := syntax.NewPrinter().Print(&sb, node); err != nil {
+		return ""
+	}
+	return sb.String()
+}
+
+var errNegativeIndex = errors.New("negative array index")
+
+// setElem assigns the element with the given key, if vr is an associative
+// array, or else index.
+func (e *expander) setElem(name string, vr Variable, i int, key, val string) error {
+	wenv, ok := e.Env.(WriteEnviron)
+	if !ok {
+		return fmt.Errorf("environment is read-only")
+	}
+	if name == "IFS" {
+		e.ifs() // setting an element only affects later expansions
+	}
 	switch vr.Kind {
 	case Associative:
-		key := "0"
-		if idx != nil {
-			var err error
-			if key, err = e.assocKey(idx); err != nil {
-				return err
-			}
-		}
 		if es, ok := wenv.(internal.ElemSetter); ok && es.SetElem(name, true, 0, key, val) {
 			return nil
 		}
@@ -980,29 +1032,65 @@ func (e *expander) assignElem(name string, vr Variable, idx syntax.ArithmExpr, v
 		}
 		vr.Map[key] = val
 	default: // assign a single indexed element
-		i := 0
-		if idx != nil {
-			var err error
-			if i, err = e.subscript(idx); err != nil {
-				return err
-			}
-			var ok bool
-			if i, ok = internal.IndexedAbs(vr.List, vr.Indexes, i); !ok {
-				return fmt.Errorf("negative array index")
-			}
+		list, indexes := vr.List, vr.Indexes
+		if vr.Kind == String && vr.IsSet() {
+			list, indexes = []string{vr.Str}, nil
+		}
+		if i, ok = internal.IndexedAbs(list, indexes, i); !ok {
+			return errNegativeIndex
 		}
 		if es, ok := wenv.(internal.ElemSetter); ok && es.SetElem(name, false, i, "", val) {
 			return nil
 		}
-		list, indexes := slices.Clone(vr.List), slices.Clone(vr.Indexes)
-		if vr.Kind == String && vr.IsSet() {
-			list, indexes = []string{vr.Str}, nil
-		}
-		list, indexes = internal.SetIndexedElem(list, indexes, i, val)
+		list, indexes = internal.SetIndexedElem(slices.Clone(list), slices.Clone(indexes), i, val)
 		vr.Kind, vr.Str, vr.List, vr.Indexes = Indexed, "", list, indexes
 	}
 	vr.Set = true
 	return wenv.Set(name, vr)
+}
+
+// sliceString applies ${var:offset:length} slicing to a single value,
+// in characters rather than bytes.
+func (e *expander) sliceString(pe *syntax.ParamExp, str string) (string, error) {
+	rs := []rune(str)
+	offset := 0
+	if pe.Slice.Offset != nil {
+		n, err := e.arithmExp(sliceName(pe), pe.Slice.Offset)
+		if err != nil {
+			return "", err
+		}
+		if n < 0 {
+			n += len(rs)
+		}
+		if n < 0 || n > len(rs) {
+			return "", nil // like Bash, the length is not evaluated
+		}
+		offset = n
+	}
+	end := len(rs)
+	if pe.Slice.Length != nil {
+		n, err := e.arithmExp(sliceName(pe), pe.Slice.Length)
+		if err != nil {
+			return "", err
+		}
+		if n >= 0 {
+			end = offset + min(n, len(rs)-offset)
+		} else if end += n; end < offset {
+			return "", negativeSliceError(n)
+		}
+	}
+	return string(rs[offset:end]), nil
+}
+
+// sliceName returns the parameter of a slice like ${a[@]:1}, as errors show it.
+func sliceName(pe *syntax.ParamExp) string {
+	if pe.Param == nil {
+		return ""
+	}
+	if pe.Index != nil {
+		return pe.Param.Value + "[" + nodeLit(pe.Index) + "]"
+	}
+	return pe.Param.Value
 }
 
 func (e *expander) namesByPrefix(prefix string) []string {

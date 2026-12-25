@@ -18,6 +18,9 @@ func Word(expr syntax.ArithmExpr) *syntax.Word {
 	if word, ok := expr.(*syntax.Word); ok {
 		return word
 	}
+	if text, ok := expr.(*syntax.ArithmText); ok {
+		return &syntax.Word{Parts: text.Parts}
+	}
 	return &syntax.Word{Parts: appendParts(nil, expr)}
 }
 

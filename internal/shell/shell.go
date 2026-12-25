@@ -72,7 +72,7 @@ type Shell struct {
 func New(opts Options) (*Shell, error) {
 	sh := &Shell{
 		opts:     opts,
-		parser:   syntax.NewParser(syntax.Variant(syntax.LangBash)),
+		parser:   syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.ArithmTexts(true)),
 		cmdCache: &commandCache{},
 	}
 	sh.jobsCtx, sh.cancelJobs = context.WithCancel(context.Background())

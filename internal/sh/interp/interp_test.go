@@ -54,7 +54,7 @@ var pathProg = func() string {
 
 func parse(tb testing.TB, parser *syntax.Parser, src string) *syntax.File {
 	if parser == nil {
-		parser = syntax.NewParser()
+		parser = syntax.NewParser(syntax.ArithmTexts(true))
 	}
 	file, err := parser.Parse(strings.NewReader(src), "")
 	if err != nil {
@@ -2944,7 +2944,7 @@ read -r l <err; echo "$l"`,
 	},
 	{
 		"x=0; echo $((1/0 && x++))\necho $x",
-		"division by zero\n0\n #JUSTERR",
+		"1/0 && x++: division by 0 (error token is \"0 && x++\")\n0\n #JUSTERR",
 	},
 	{
 		"echo $(((1 & 2) != (1 | 2)))",
@@ -2976,7 +2976,7 @@ read -r l <err; echo "$l"`,
 	},
 	{
 		"let x=2**-1; echo $((2 ** -1))",
-		"exponent less than 0\nexponent less than 0\nexit status 1 #JUSTERR",
+		"let: x=2**-1: exponent less than 0 (error token is \"1\")\n2 ** -1: exponent less than 0 (error token is \"1\")\nexit status 1 #JUSTERR",
 	},
 	{
 		"echo $((1 ? 2 : 3)) $((0 ? 2 : 3))",
@@ -3070,7 +3070,7 @@ read -r l <err; echo "$l"`,
 	},
 	{
 		"a=b b=a; echo $(($a))",
-		"b: expression recursion level exceeded\nexit status 1 #JUSTERR",
+		"a: expression recursion level exceeded (error token is \"a\")\nexit status 1 #JUSTERR",
 	},
 	// A variable's value is evaluated as an arithmetic expression.
 	{"a='1+2'; echo $((a*2)) $((a))", "6 3\n"},
@@ -3108,32 +3108,32 @@ read -r l <err; echo "$l"`,
 	// the shell in an expansion but not in an arithmetic command.
 	{
 		"echo $((08)); echo after",
-		"08: value too great for base\nexit status 1 #JUSTERR",
+		"08: value too great for base (error token is \"08\")\nexit status 1 #JUSTERR",
 	},
 	{
 		"x=1a; echo $((x+1)); echo after",
-		"1a: value too great for base\nexit status 1 #JUSTERR",
+		"1a: value too great for base (error token is \"1a\")\nexit status 1 #JUSTERR",
 	},
 	{
 		"x='3 4'; echo $((x+1)); echo after",
-		"3 4: arithmetic syntax error in expression\nexit status 1 #JUSTERR",
+		"3 4: arithmetic syntax error in expression (error token is \"4\")\nexit status 1 #JUSTERR",
 	},
 	{
 		"a=a; echo $((a+1)); echo after",
-		"a: expression recursion level exceeded\nexit status 1 #JUSTERR",
+		"a: expression recursion level exceeded (error token is \"a\")\nexit status 1 #JUSTERR",
 	},
 	{
 		"x=08; ((x)); echo after $?; let y=x+1; echo after $?",
-		"08: value too great for base\nafter 1\n08: value too great for base\nafter 1\n #JUSTERR",
+		"((: 08: value too great for base (error token is \"08\")\nafter 1\nlet: 08: value too great for base (error token is \"08\")\nafter 1\n #JUSTERR",
 	},
 	{"exec 2>/dev/null; let a=1/0 b=1; echo $? ${b-unset}", "1 unset\n"},
 	{
 		"let x=3; let 3/0; ((3/0)); let x/=0; echo $((x/y))",
-		"division by zero\ndivision by zero\ndivision by zero\ndivision by zero\nexit status 1 #JUSTERR",
+		"let: 3/0: division by 0 (error token is \"0\")\n((: 3/0: division by 0 (error token is \"0\")\nlet: x/=0: division by 0 (error token is \"0\")\nx/y: division by 0 (error token is \"y\")\nexit status 1 #JUSTERR",
 	},
 	{
 		"let x=3; let 3%0; ((3%0)); let x%=0; echo $((x%y))",
-		"division by zero\ndivision by zero\ndivision by zero\ndivision by zero\nexit status 1 #JUSTERR",
+		"let: 3%0: division by 0 (error token is \"0\")\n((: 3%0: division by 0 (error token is \"0\")\nlet: x%=0: division by 0 (error token is \"0\")\nx%y: division by 0 (error token is \"y\")\nexit status 1 #JUSTERR",
 	},
 	// Any arithmetic error in an expansion abandons the rest of the line,
 	// including a slice offset, or $((...)) within an arithmetic command.
@@ -3976,7 +3976,7 @@ done <<< 2`,
 	},
 	{
 		"a=(1 2); ((a[*]++)); echo ${a[@]}",
-		"a[*]: bad array subscript\n1 2\n #JUSTERR",
+		"a[*]: bad array subscript\na[*]: bad array subscript\n1 2\n #JUSTERR",
 	},
 	{
 		"a=(1 2) x=(); a+=b x+=c; echo ${a[@]}; echo ${x[@]}",
@@ -4032,7 +4032,7 @@ done <<< 2`,
 	},
 	{
 		`a=(b); echo ${a[-2]}`,
-		"negative array index\n #JUSTERR",
+		"a: bad array subscript\n\n #JUSTERR",
 	},
 	// TODO: also test with gaps in arrays.
 	{
@@ -4648,7 +4648,7 @@ done <<< 2`,
 	{`declare -A a=(["foo bar"]=1); n="a[foo bar]"; echo "${!n}"; b=(x y); n="b[1+1-1]"; echo "${!n}"; n="b[@]"; echo "${!n}"`, "1\ny\nx y\n"},
 	{
 		`b=(x y); n="b[1+]"; echo "${!n}"; echo after`,
-		"b[1+]: bad array subscript\nexit status 1 #JUSTERR",
+		"1+: arithmetic syntax error: operand expected (error token is \"+\")\nexit status 1 #JUSTERR",
 	},
 	// The subscript of an indirect expansion is evaluated once.
 	{`a=(x y); x=1; y=2; i=0; echo ${!a[i++]} $i; printf "<%s>" "${!a[i++]}"; echo " $i"; j=0; echo "${!a[j++]:-d}" $j`, "1 1\n<2> 2\n1 1\n"},
@@ -4802,21 +4802,21 @@ done <<< 2`,
 	},
 	{
 		"x=08\necho $((x)); echo same\necho after",
-		"08: value too great for base\nafter\n #JUSTERR",
+		"08: value too great for base (error token is \"08\")\nafter\n #JUSTERR",
 	},
 	// Any error in an array subscript abandons the rest of the line,
 	// even in an arithmetic command, without modifying the array.
 	{
 		"a=(1 2)\na[08]=5; echo same\nx=1+\n{ a[x]=5; echo same; }\necho after; declare -p a",
-		"08: value too great for base\n1+: arithmetic syntax error in expression\nafter\ndeclare -a a=([0]=\"1\" [1]=\"2\")\n #JUSTERR",
+		"08: value too great for base (error token is \"08\")\n1+: arithmetic syntax error: operand expected (error token is \"+\")\nafter\ndeclare -a a=([0]=\"1\" [1]=\"2\")\n #JUSTERR",
 	},
 	{
 		"a=(1 2)\nunset 'a[08]'; echo same\ndeclare a[08]=5; echo same\na+=([1/0]=3); echo same\necho after; declare -p a",
-		"08: value too great for base\n08: value too great for base\ndivision by zero\nafter\ndeclare -a a=([0]=\"1\" [1]=\"2\")\n #JUSTERR",
+		"08: value too great for base (error token is \"08\")\n08: value too great for base (error token is \"08\")\n1/0: division by 0 (error token is \"0\")\nafter\ndeclare -a a=([0]=\"1\" [1]=\"2\")\n #JUSTERR",
 	},
 	{
 		"a=(1 2)\n((a[08] = 3)); echo same\nlet 'a[1/0] = 3' b=4; echo same\n((a[1/0])); echo same\necho ${a[1/0]}; echo same\necho after $b; declare -p a",
-		"08: value too great for base\ndivision by zero\ndivision by zero\ndivision by zero\nafter\ndeclare -a a=([0]=\"1\" [1]=\"2\")\n #JUSTERR",
+		"08: value too great for base (error token is \"08\")\n1/0: division by 0 (error token is \"0\")\n1/0: division by 0 (error token is \"0\")\n1/0: division by 0 (error token is \"0\")\nafter\ndeclare -a a=([0]=\"1\" [1]=\"2\")\n #JUSTERR",
 	},
 	{
 		"exec 2>/dev/null; a=(1 2)\na[08]=5; echo same\n((a[1/0] = 3)); echo same\necho after $?; declare -p a",
@@ -6364,7 +6364,7 @@ func runsConcurrently(node syntax.Node) bool {
 func TestRunnerRun(t *testing.T) {
 	t.Parallel()
 
-	p := syntax.NewParser()
+	p := syntax.NewParser(syntax.ArithmTexts(true))
 	for _, c := range runTests {
 		t.Run("", func(t *testing.T) {
 			skipIfUnsupported(t, c.in)
@@ -6960,7 +6960,7 @@ func TestRunnerOpts(t *testing.T) {
 			"bar\nbar\n",
 		},
 	}
-	p := syntax.NewParser()
+	p := syntax.NewParser(syntax.ArithmTexts(true))
 	for _, c := range cases {
 		t.Run("", func(t *testing.T) {
 			skipIfUnsupported(t, c.in)
@@ -7054,7 +7054,7 @@ func TestRunnerContext(t *testing.T) {
 		"$(while true; do true; done)",
 		"while true; do true; done | while true; do true; done",
 	}
-	p := syntax.NewParser()
+	p := syntax.NewParser(syntax.ArithmTexts(true))
 	for _, in := range cases {
 		t.Run("", func(t *testing.T) {
 			file := parse(t, p, in)
@@ -7100,7 +7100,7 @@ func testCancelBlockedStdinRead(t *testing.T, in string) {
 	}
 	t.Parallel()
 
-	p := syntax.NewParser()
+	p := syntax.NewParser(syntax.ArithmTexts(true))
 	file := parse(t, p, in)
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	// Make the linter happy, even though we deliberately wait for the timeout.
