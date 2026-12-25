@@ -338,6 +338,7 @@ dispatch:
 			} else if _, ok := r.Funcs[arg]; ok && funcs {
 				r.unshareFuncs()
 				delete(r.Funcs, arg)
+				r.funcGen++
 			}
 		}
 	case "echo":
@@ -698,7 +699,7 @@ dispatch:
 			return failf(2, "%s%s: %s: integer expression expected\n", r.posPrefix(pos), name, bad)
 		}
 	case "exec":
-		// TODO: Consider unix.Exec, i.e. actually replacing
+		// TODO: Consider syscall.Exec, i.e. actually replacing
 		// the process. It's in theory what a shell should do,
 		// but in practice it would kill the entire Go process
 		// and it's not available on Windows.
@@ -1333,14 +1334,16 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 		return nil, nil
 	}
 
-	var line []byte
+	line := r.lineBuf[:0]
+	defer func() { r.lineBuf = line[:0] }()
 	esc := false
 	charStart := 0 // where the character being read starts in line
 
 	// Read one byte at a time, so that we don't consume any input past what
-	// we return, unless we can give it back.
-	buf := r.readAhead.buffer(r.stdin)
-	if len(buf) == 1 { // reading may block
+	// we return, unless we can give it back or nothing else needs it.
+	in := r.input()
+	if in.empty() && in.mode != inputFile { // reading may block
+		r.flushOutput()
 		stopc := make(chan struct{})
 		stop := context.AfterFunc(ctx, func() {
 			r.stdin.SetReadDeadline(time.Now())
@@ -1356,10 +1359,10 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 		}()
 	}
 	for {
-		n, err := r.stdin.Read(buf)
-		if n > 1 && nchars < 0 && !esc && delim >= 0 {
+		buf, err := in.peek()
+		if len(buf) > 1 && nchars < 0 && !esc && delim >= 0 && (raw || delim != '\\') {
 			// The common case of a line without any escapes.
-			chunk := buf[:n]
+			chunk := buf
 			end := bytes.IndexByte(chunk, byte(delim))
 			if end >= 0 {
 				chunk = chunk[:end]
@@ -1370,16 +1373,17 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 					return nil, errReadTooLarge
 				}
 				if end >= 0 {
-					return line, r.readAhead.unread(n - end - 1)
+					return line, r.consume(in, end+1)
 				}
 				charStart = len(line)
+				in.pos += len(buf)
 				if err != nil {
 					return line, err
 				}
 				continue
 			}
 		}
-		for i, b := range buf[:n] {
+		for i, b := range buf {
 			switch {
 			case !raw && b == '\\' && !esc:
 				line = append(line, b)
@@ -1391,7 +1395,7 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 				charStart = len(line)
 				esc = false
 			case !esc && int(b) == delim:
-				return line, r.readAhead.unread(n - i - 1)
+				return line, r.consume(in, i+1)
 			default:
 				line = append(line, b)
 				esc = false
@@ -1399,7 +1403,7 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 				if utf8.FullRune(line[charStart:]) {
 					charStart = len(line)
 					if nchars--; nchars == 0 {
-						return line, r.readAhead.unread(n - i - 1)
+						return line, r.consume(in, i+1)
 					}
 				}
 			}
@@ -1407,6 +1411,7 @@ func (r *Runner) readLine(ctx context.Context, raw bool, delim, nchars int) ([]b
 				return nil, errReadTooLarge
 			}
 		}
+		in.pos += len(buf)
 		if err != nil {
 			return line, err
 		}
@@ -1743,6 +1748,7 @@ func (r *Runner) runEnable(args []string) exitStatus {
 		}
 		if !disable {
 			delete(r.disabledBuiltins, name)
+			r.funcGen++
 			continue
 		}
 		if slices.Contains(declBuiltins, name) {
@@ -1754,6 +1760,7 @@ func (r *Runner) runEnable(args []string) exitStatus {
 			r.disabledBuiltins = make(map[string]bool)
 		}
 		r.disabledBuiltins[name] = true
+		r.funcGen++
 	}
 	return exit
 }

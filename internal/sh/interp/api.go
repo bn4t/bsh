@@ -160,7 +160,12 @@ type Runner struct {
 
 	stdin stdinFile // e.g. the read end of a pipe
 
-	readAhead readAhead // for [Runner.readLine]
+	fileInput inputBuffer  // for [Runner.input]
+	soleInput *inputBuffer // for a pipe which only this runner reads from
+	ownStdin  stdinFile    // the last file opened by redirecting stdin
+	lineBuf   []byte       // for [Runner.readLine]
+
+	output outputBuffer
 
 	stdout io.Writer
 	stderr io.Writer
@@ -183,6 +188,15 @@ type Runner struct {
 
 	// >0 to break or continue out of N enclosing loops
 	breakEnclosing, contnEnclosing int
+
+	codeState
+
+	// syms holds the variables which compiled code uses; see [symTable].
+	// It is nil until any code is compiled.
+	syms *symTable
+
+	// brokenPipe is set to stop the shell; see [Runner.checkPipe].
+	brokenPipe bool
 
 	inLoop    bool
 	inFunc    bool
@@ -1595,6 +1609,7 @@ func (r *Runner) Run(ctx context.Context, node syntax.Node) error {
 	}
 	r.fillExpandConfig(ctx)
 	r.exit = exitStatus{}
+	r.funcGen++ // the caller may have changed Funcs
 	r.abandoned = false
 	r.filename = ""
 	switch node := node.(type) {

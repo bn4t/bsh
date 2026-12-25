@@ -6,8 +6,9 @@ import (
 )
 
 // splitPlain is [ReadFields] for a line without any escapes, whose fields are
-// parts of the line itself. ok is false if IFS has other than ASCII characters.
-func splitPlain(s, ifs string, n int) (fields []string, ok bool) {
+// parts of the line itself, appending them to dst. ok is false if IFS has
+// other than ASCII characters.
+func splitPlain(dst []string, s, ifs string, n int) (fields []string, ok bool) {
 	var delims, spaces charSet
 	for i := range len(ifs) {
 		c := ifs[i]
@@ -41,6 +42,7 @@ func splitPlain(s, ifs string, n int) (fields []string, ok bool) {
 		}
 		return w, s
 	}
+	fields = dst
 	var w string
 	if n < 0 {
 		for len(skipSpace(s)) > 0 {
@@ -49,7 +51,6 @@ func splitPlain(s, ifs string, n int) (fields []string, ok bool) {
 		}
 		return fields, true
 	}
-	fields = make([]string, 0, max(n, 1))
 	for range n - 1 {
 		w, s = word(s)
 		fields = append(fields, w)

@@ -236,6 +236,14 @@ func (e *expander) simpleFields(fields []string, word *syntax.Word) (_ []string,
 				return fields, true, nil
 			}
 		}
+		if pe, ok := word.Parts[0].(*syntax.ParamExp); ok && simpleParam(pe) {
+			vr := e.Env.Get(pe.Param.Value)
+			if vr.Kind != String || !vr.Set || e.ifs() != defaultIFS || globChars.in(vr.Str) {
+				return fields, false, nil
+			}
+			fields = e.splitDefault(fields, vr.Str)
+			return fields, true, nil
+		}
 		if ae, ok := wp.(*syntax.ArithmExp); ok {
 			val, err := e.arithmExpansion(ae)
 			e.size += len(val)
@@ -300,10 +308,39 @@ func (e *expander) simpleFields(fields []string, word *syntax.Word) (_ []string,
 	return fields, true, nil
 }
 
+// splitDefault splits a value which is not a pattern using the default IFS.
+func (e *expander) splitDefault(fields []string, val string) []string {
+	start := -1
+	for i := range len(val) {
+		if c := val[i]; c != ' ' && c != '\t' && c != '\n' {
+			if start < 0 {
+				start = i
+			}
+			continue
+		}
+		if start >= 0 {
+			fields = append(fields, val[start:i])
+			e.size += i - start
+			e.fields++
+			start = -1
+			if e.fields > internal.MaxExpandFields {
+				return fields // the caller fails
+			}
+		}
+	}
+	if start >= 0 {
+		fields = append(fields, val[start:])
+		e.size += len(val) - start
+		e.fields++
+	}
+	return fields
+}
+
 // singleField reports whether the value of an unquoted expansion can't be
 // split into fields nor be a pattern.
-func (e *expander) singleField(val string) bool {
-	ifs := e.ifs()
+func (e *expander) singleField(val string) bool { return singleField(val, e.ifs()) }
+
+func singleField(val, ifs string) bool {
 	if ifs == defaultIFS {
 		return !splitChars.in(val)
 	}

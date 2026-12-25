@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
@@ -102,7 +103,8 @@ func (r *Runner) fillExpandConfig(ctx context.Context) {
 				return err
 			}
 			r2 := r.subshell(false)
-			r2.jc = nil // like bash, command substitutions have no job control
+			r2.jc = nil          // like bash, command substitutions have no job control
+			r2.inLoop = r.inLoop // break ends the substitution
 			cw := &cmdSubstWriter{parent: r.cmdSubst, w: w}
 			r2.stdout, r2.cmdSubst = cw, cw
 			r2.stmts(ctx, cs.Stmts)
@@ -378,7 +380,20 @@ func (r *Runner) handlerCtx(ctx context.Context, kind handlerKind, pos syntax.Po
 }
 
 func (r *Runner) out(s string) {
-	io.WriteString(r.stdout, s)
+	_, err := io.WriteString(r.stdout, s)
+	r.checkPipe(err)
+}
+
+// checkPipe ends the shell, unless it is interactive, once nothing reads its
+// output anymore. A program would be killed by SIGPIPE, which the shell can't
+// rely on for the elements of a pipeline, as they are all the same process.
+func (r *Runner) checkPipe(err error) {
+	if err == nil || !errors.Is(err, syscall.EPIPE) || r.interactive && r.subshellLevel == 0 {
+		return
+	}
+	if _, ok := r.traps["PIPE"]; !ok {
+		r.brokenPipe = true
+	}
 }
 
 func (r *Runner) outf(format string, a ...any) {
@@ -458,6 +473,15 @@ func (r *Runner) stop(ctx context.Context) bool {
 	if r.exit.discarding || !r.handlingTrap && (r.exit.returning || r.exit.exiting) {
 		return true
 	}
+	if r.breakEnclosing > 0 || r.contnEnclosing > 0 {
+		return true // skip the rest of the loop's body, however nested
+	}
+	if r.brokenPipe {
+		// Like a program killed by SIGPIPE, such as in `yes | head`.
+		r.brokenPipe = false
+		r.exit = exitStatus{code: 128 + 13, exiting: true}
+		return true
+	}
 	for cw := r.cmdSubst; cw != nil; cw = cw.parent {
 		if cw.failed.Load() {
 			return true
@@ -479,6 +503,12 @@ func (r *Runner) stop(ctx context.Context) bool {
 const maxStmtDepth = 10_000
 
 func (r *Runner) stmt(ctx context.Context, st *syntax.Stmt) {
+	if r.inCode {
+		// Whatever the statement does must come after what compiled code did.
+		r.inCode = false
+		r.syncIO()
+		defer r.resumeCode()
+	}
 	if r.stop(ctx) {
 		return
 	}
@@ -699,9 +729,11 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 	if len(st.Redirs) > 0 {
 		r.reportBgStart(0) // opening a file may block
 	}
+	redirected := true
 	for _, rd := range st.Redirs {
 		h, err := r.redir(ctx, rd)
 		if err != nil {
+			redirected = false
 			if !r.exit.fatalExit {
 				// A fatal error from a handler is reported by [Runner.Run].
 				r.errf("%v\n", err)
@@ -718,6 +750,10 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 		r.bgDropHolds = false
 		n = r.dropUnusedHolds(n)
 	}
+	oldSole := r.soleInput
+	if len(st.Redirs) > 0 && redirected && pipeRedir(st.Redirs) && r.onlyReads(st.Cmd) {
+		r.soleInput = newSoleInput(r.stdin)
+	}
 	if r.exit.ok() && st.Cmd != nil {
 		if _, ok := st.Cmd.(*syntax.CallExpr); ok {
 			for _, h := range files {
@@ -733,13 +769,15 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 			r.pipeStatus = append(r.pipeStatus[:0], int(r.exit.code))
 		}
 	}
+	r.soleInput = oldSole
 	if st.Negated {
 		if r.exit.ok() {
 			r.exit.code = 1
 		} else {
 			r.exit.clear()
 		}
-	} else if b, ok := st.Cmd.(*syntax.BinaryCmd); ok && (b.Op == syntax.AndStmt || b.Op == syntax.OrStmt) {
+	} else if redirected && compoundCmd(st.Cmd) {
+		// Any command within it which failed was already considered.
 	} else if r.exit.discarding {
 		// Abandoning the current commands skips the ERR trap.
 	} else if !r.exit.ok() && !r.noErrExit {
@@ -749,7 +787,8 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 		// If the "errexit" option is set and a command failed, exit the shell. Exceptions:
 		//
 		//   conditions (if <cond>, while <cond>, etc)
-		//   part of && or || lists; excluded via "else" above
+		//   part of && or || lists, or any compound command ending in one;
+		//   excluded via "else" above
 		//   preceded by !; excluded via "else" above
 		if r.opts[optErrExit] {
 			r.exit.exiting = true
@@ -770,6 +809,18 @@ func (r *Runner) stmtSync(ctx context.Context, st *syntax.Stmt) {
 }
 
 // exitSubshell cleans up once a subshell is done, without exiting its parent.
+// compoundCmd reports whether the "errexit" option and the ERR trap only
+// apply to the commands within cm, rather than to its own exit status.
+func compoundCmd(cm syntax.Command) bool {
+	switch cm := cm.(type) {
+	case *syntax.BinaryCmd:
+		return cm.Op == syntax.AndStmt || cm.Op == syntax.OrStmt
+	case *syntax.Block, *syntax.IfClause, *syntax.WhileClause, *syntax.ForClause, *syntax.CaseClause:
+		return true
+	}
+	return false
+}
+
 func (r *Runner) exitSubshell() {
 	r.exit.exiting = false
 	r.exit.discarding = false
@@ -904,13 +955,17 @@ func (r *Runner) callExpr(ctx context.Context, cm *syntax.CallExpr) {
 	origEnv := r.writeEnv
 	if len(cm.Assigns) > 0 {
 		r.writeEnv = r.prefixAssigns(cm.Assigns)
+		r.syms.reset()
 	}
 
 	trace.call(fields)
 	trace.newLineFlush()
 
 	r.call(ctx, cm.Args[0].Pos(), fields)
-	r.writeEnv = origEnv
+	if r.writeEnv != origEnv {
+		r.writeEnv = origEnv
+		r.syms.reset()
+	}
 }
 
 func (r *Runner) ifClause(ctx context.Context, cm *syntax.IfClause) {
@@ -993,6 +1048,9 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 				r3 := r.subshell(false)
 				r3.inLoop = r.inLoop && pipeElemInLoop(cm.Y)
 				r3.stdin = pr
+				if r3.onlyReads(cm.Y) {
+					r3.soleInput = newSoleInput(pr)
+				}
 				r3.pipeElem(ctx, cm.Y, pr, handed)
 				r3.exitSubshell()
 				r.exit = r3.exit
@@ -1022,7 +1080,11 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 			r.unsupported()
 			break
 		}
-		for !r.stop(ctx) {
+		last := exitStatus{} // of the last command run in the body
+		for i := 0; !r.stop(ctx); i++ {
+			if r.hotLoop(ctx, cm, i, nil) {
+				break
+			}
 			oldNoErrExit := r.noErrExit
 			r.noErrExit = true
 			// Like in Bash, the condition is part of the loop.
@@ -1034,9 +1096,16 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 
 			stop := r.exit.ok() == cm.Until
 			r.exit.clear()
-			if stop || r.loopStmtsBroken(ctx, cm.Do) {
+			if stop {
+				if r.exit.ok() && !r.stop(ctx) {
+					r.exit = last
+				}
 				break
 			}
+			if r.loopStmtsBroken(ctx, cm.Do) {
+				break
+			}
+			last = r.exit
 		}
 	case *syntax.ForClause:
 		if cm.Foreach || cm.Short { // zsh's alternate forms
@@ -1101,31 +1170,11 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 				break
 			}
 
-			for _, field := range items {
-				var err error
-				if vr := r.lookupVar(name); vr.Kind != expand.NameRef {
-					if !r.setString(name, field) {
-						err = r.setVar(name, expand.Variable{Set: true, Exported: vr.Exported, Kind: expand.String, Str: field})
-					}
-				} else {
-					// Like Bash, a nameref refers to each word in turn.
-					err = r.setNameRef(name, vr, field, false)
-				}
-				if err != nil {
-					r.exit.code = 1
+			for i, field := range items {
+				if r.hotLoop(ctx, cm, i, items[i:]) || !r.setLoopVar(y, field) {
 					break
 				}
-				trace.stringf("for %s in", y.Name.Value)
-				if inToken {
-					for _, item := range y.Items {
-						trace.string(" ")
-						trace.expr(item)
-					}
-				} else {
-					trace.string(` "$@"`)
-				}
-				trace.newLineFlush()
-				if r.loopStmtsBroken(ctx, cm.Do) {
+				if r.loopStmtsBroken(ctx, cm.Do) || r.stop(ctx) {
 					break
 				}
 			}
@@ -1135,13 +1184,16 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 					break
 				}
 			}
-			for {
+			for i := 0; ; i++ {
+				if r.hotLoop(ctx, cm, i, nil) {
+					break
+				}
 				if y.Cond != nil {
 					if n, err := r.arithm(y.Cond); n == 0 || err != nil {
 						break
 					}
 				}
-				if r.stop(ctx) || r.loopStmtsBroken(ctx, cm.Do) {
+				if r.stop(ctx) || r.loopStmtsBroken(ctx, cm.Do) || r.stop(ctx) {
 					break
 				}
 				if y.Post != nil {
@@ -1420,6 +1472,38 @@ func (r *Runner) otherCmd(ctx context.Context, cm syntax.Command) {
 	}
 }
 
+// setLoopVar sets the variable of a loop over words for its next iteration,
+// reporting whether to go on.
+func (r *Runner) setLoopVar(y *syntax.WordIter, field string) bool {
+	name := y.Name.Value
+	var err error
+	if vr := r.lookupVar(name); vr.Kind != expand.NameRef {
+		if !r.setString(name, field) {
+			err = r.setVar(name, expand.Variable{Set: true, Exported: vr.Exported, Kind: expand.String, Str: field})
+		}
+	} else {
+		// Like Bash, a nameref refers to each word in turn.
+		err = r.setNameRef(name, vr, field, false)
+	}
+	if err != nil {
+		r.exit.code = 1
+		return false
+	}
+	if trace := r.tracer(); trace != nil {
+		trace.stringf("for %s in", name)
+		if y.InPos.IsValid() {
+			for _, item := range y.Items {
+				trace.string(" ")
+				trace.expr(item)
+			}
+		} else {
+			trace.string(` "$@"`)
+		}
+		trace.newLineFlush()
+	}
+	return true
+}
+
 // printDeclare prints a declare command which recreates a variable,
 // like Bash's `declare -p`.
 // Values are quoted differently than in Bash,
@@ -1570,8 +1654,9 @@ func pipeElemInLoop(st *syntax.Stmt) bool {
 // and each assignment after the first expands within it.
 func (r *Runner) prefixAssigns(assigns []*syntax.Assign) *overlayEnviron {
 	parent := r.writeEnv
-	temp := &overlayEnviron{parent: parent, kind: scopeTemp}
+	temp := &overlayEnviron{parent: parent, kind: scopeTemp, syms: r.syms}
 	r.writeEnv = temp
+	r.syms.reset()
 	for _, as := range assigns {
 		// The temporary variable starts from the string value,
 		// so that x+=y appends and arrays are replaced.
@@ -1588,6 +1673,7 @@ func (r *Runner) prefixAssigns(assigns []*syntax.Assign) *overlayEnviron {
 		r.varErr(temp.set(name, vr))
 	}
 	r.writeEnv = parent
+	r.syms.reset()
 	return temp
 }
 
@@ -1940,6 +2026,9 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, err
 			return nil, err
 		}
 		r.setFD(n, stdin, nil)
+		if n == 0 {
+			r.ownStdin = stdin
+		}
 		return r.hold(f, stdin), nil
 	case syntax.RdrOut, syntax.AppOut, syntax.RdrClob:
 		r.setFD(n, nil, f)
@@ -1959,7 +2048,12 @@ func (r *Runner) redir(ctx context.Context, rd *syntax.Redirect) (*stmtHold, err
 func (r *Runner) loopStmtsBroken(ctx context.Context, stmts []*syntax.Stmt) bool {
 	oldInLoop := r.inLoop
 	r.inLoop = true
-	defer func() { r.inLoop = oldInLoop }()
+	defer func() {
+		r.inLoop = oldInLoop
+		if !oldInLoop { // break 9 only ends as many loops as there are
+			r.breakEnclosing, r.contnEnclosing = 0, 0
+		}
+	}()
 	for _, stmt := range stmts {
 		r.stmt(ctx, stmt)
 		if r.contnEnclosing > 0 {
@@ -1995,47 +2089,7 @@ func (r *Runner) call(ctx context.Context, pos syntax.Pos, args []string) {
 	}
 	if body != nil {
 		r.reportBgStart(0) // not one external program
-		if !r.enterCall(name, &r.callDepth) {
-			return
-		}
-		// stack them to support nested func calls
-		oldParams := r.Params
-		r.Params = args[1:]
-		oldInFunc := r.inFunc
-		r.inFunc = true
-		r.funcStack = append(r.funcStack, name)
-		r.funcLines = append(r.funcLines, pos.Line())
-		defFile, _ := r.defFiles.Load(body)
-		file, _ := defFile.(string)
-		r.funcFiles = append(r.funcFiles, file)
-
-		// Functions run in a nested scope.
-		origEnv := r.writeEnv
-		r.writeEnv = &overlayEnviron{parent: r.writeEnv, kind: scopeFunc}
-
-		oldFrame := r.frame
-		r.nextFrame++
-		r.frame = r.nextFrame
-		if cmd, ok := r.trapApplies("DEBUG", optFuncTrace); ok && r.opts[optFuncTrace] {
-			r.runTrap(ctx, cmd, "DEBUG") // set -T: also on entering the function
-		}
-
-		r.stmt(ctx, body)
-
-		if t, ok := r.traps["RETURN"]; ok && t.cmd != "" && (t.frame == r.frame || r.opts[optFuncTrace]) {
-			r.runTrap(ctx, t.cmd, "RETURN")
-		}
-		r.frame = oldFrame
-
-		r.writeEnv = origEnv
-
-		r.Params = oldParams
-		r.inFunc = oldInFunc
-		r.funcStack = r.funcStack[:len(r.funcStack)-1]
-		r.funcLines = r.funcLines[:len(r.funcLines)-1]
-		r.funcFiles = r.funcFiles[:len(r.funcFiles)-1]
-		r.callDepth--
-		r.exit.returning = false
+		r.callFunc(ctx, pos.Line(), name, body, r.unit(body), args[1:])
 		return
 	}
 	if builtin {

@@ -112,7 +112,8 @@ func (r *Runner) echo(args []string, newline bool) {
 		buf = append(buf, '\n')
 	}
 	if len(buf) > 0 {
-		r.stdout.Write(buf)
+		_, err := r.stdout.Write(buf)
+		r.checkPipe(err)
 	}
 }
 

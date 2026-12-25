@@ -1844,7 +1844,7 @@ func ReadFields(cfg *Config, s string, n int, raw bool) []string {
 	defer e.release()
 
 	if raw || strings.IndexByte(s, '\\') < 0 {
-		if fields, ok := splitPlain(s, e.ifs(), n); ok {
+		if fields, ok := splitPlain(nil, s, e.ifs(), n); ok {
 			return fields
 		}
 	}

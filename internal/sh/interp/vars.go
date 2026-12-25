@@ -36,9 +36,13 @@ type overlayEnviron struct {
 	// parent is the enclosing scope, which is [Runner.Env] for the root.
 	parent expand.Environ
 
-	// values maps normalized variable names, per [overlayEnviron.normalize].
+	// values holds variables by normalized name, per [overlayEnviron.normalize].
 	// The variables are modified in place, unless shared is set.
-	values map[string]*namedVariable
+	values varMap
+
+	// syms is the [Runner.syms] of the runner whose [Runner.writeEnv] this is
+	// a part of, which must be told about any variable added or removed.
+	syms *symTable
 
 	// shared is set when values is shared with the scope of a parent shell,
 	// so that it is copied before it is first modified; see [overlayEnviron.share].
@@ -55,6 +59,10 @@ type overlayEnviron struct {
 	// those with the same [namedVariable.epoch], or none if zero;
 	// see [overlayEnviron.own].
 	epoch uint64
+
+	// shares is set once a subshell may refer to this scope, which then can't
+	// be used again for another function call; see [Runner.leaveScope].
+	shares bool
 }
 
 // lastEpoch is the last value given to an [overlayEnviron.epoch], which are
@@ -93,18 +101,63 @@ type namedVariable struct {
 	// time. Bytes are only ever added past the end of Str, as any copy of the
 	// string shares them. Copies of a variable never share its strBuf.
 	strBuf []byte
+
+	// num is the value of a string variable holding a decimal number the way
+	// the shell formats them, if isNum is set. If noStr is set too, then Str
+	// is outdated and must be set from num before it is used, so that
+	// arithmetic in a loop doesn't format numbers that are never read.
+	// Use [namedVariable.load] to read any variable which may be a number,
+	// and [namedVariable.settle] before modifying one.
+	num   int64
+	isNum bool
+	noStr bool
+
+	// sym is the symbol which last referred to this variable, if any.
+	sym *symbol
+}
+
+// load returns the variable including its string value.
+func (vr *namedVariable) load() expand.Variable {
+	if vr.noStr {
+		vr.Str, vr.noStr = formatInt(vr.num), false
+	}
+	return vr.Variable
+}
+
+// settle prepares for the variable to be modified as if it was not a number.
+func (vr *namedVariable) settle() {
+	if vr.noStr {
+		vr.Str = formatInt(vr.num)
+	}
+	vr.isNum, vr.noStr = false, false
+}
+
+// setNum sets a string variable to a number.
+func (vr *namedVariable) setNum(n int64) {
+	vr.num, vr.isNum, vr.noStr, vr.Set = n, true, true, true
+	if vr.strBuf != nil {
+		vr.strBuf = nil
+	}
+}
+
+// setStr sets a string variable to a string.
+func (vr *namedVariable) setStr(s string) {
+	vr.Str, vr.isNum, vr.noStr, vr.Set = s, false, false, true
+	if vr.strBuf != nil {
+		vr.strBuf = nil
+	}
 }
 
 // cloneValues copies the variables of a scope, which won't own their arrays.
-func cloneValues(values map[string]*namedVariable) map[string]*namedVariable {
-	if values == nil {
-		return nil
+func cloneValues(values varMap) varMap {
+	if values.len() == 0 {
+		return varMap{}
 	}
-	m := make(map[string]*namedVariable, len(values))
-	vars := make([]namedVariable, 0, len(values)) // a single allocation
-	for name, vr := range values {
-		vars = append(vars, namedVariable{Name: vr.Name, Variable: vr.Variable})
-		m[name] = &vars[len(vars)-1]
+	var m varMap
+	vars := make([]namedVariable, 0, values.len()) // a single allocation
+	for name, vr := range values.all {
+		vars = append(vars, namedVariable{Name: vr.Name, Variable: vr.load()})
+		m.put(name, &vars[len(vars)-1])
 	}
 	return m
 }
@@ -114,7 +167,7 @@ func cloneValues(values map[string]*namedVariable) map[string]*namedVariable {
 // they are next modified.
 func (o *overlayEnviron) disown() {
 	for o != nil {
-		o.epoch = 0
+		o.epoch, o.shares = 0, true
 		o, _ = o.parent.(*overlayEnviron)
 	}
 }
@@ -137,14 +190,15 @@ func (o *overlayEnviron) own(vr *namedVariable) {
 func (o *overlayEnviron) modifiable(name string) (*overlayEnviron, *namedVariable) {
 	scope := o.owner(name)
 	normalized := o.normalize(name)
-	vr := scope.values[normalized]
+	vr := scope.values.get(normalized)
 	if vr == nil || vr.ReadOnly || vr.Integer || vr.Lower || vr.Upper {
 		return nil, nil
 	}
 	if scope.shared {
 		scope.unshare()
-		vr = scope.values[normalized]
+		vr = scope.values.get(normalized)
 	}
+	vr.settle()
 	return scope, vr
 }
 
@@ -166,13 +220,10 @@ func (o *overlayEnviron) clone() *overlayEnviron {
 		c.parent = parent.clone()
 	case nil:
 	default:
-		if c.values == nil {
-			c.values = make(map[string]*namedVariable)
-		}
 		for name, vr := range parent.Each {
 			normalized := o.normalize(name)
-			if _, ok := o.values[normalized]; !ok {
-				c.values[normalized] = &namedVariable{Name: name, Variable: vr}
+			if o.values.get(normalized) == nil {
+				c.values.put(normalized, &namedVariable{Name: name, Variable: vr})
 			}
 		}
 	}
@@ -198,6 +249,7 @@ func (o *overlayEnviron) up() *overlayEnviron {
 	p := o.parent.(*overlayEnviron)
 	if o.sharedParent {
 		p = p.share()
+		p.syms = o.syms
 		o.parent, o.sharedParent = p, false
 	}
 	return p
@@ -208,13 +260,14 @@ func (o *overlayEnviron) unshare() {
 	if o.shared {
 		o.values = cloneValues(o.values)
 		o.shared = false
+		o.syms.reset()
 	}
 }
 
 func (o *overlayEnviron) Get(name string) expand.Variable {
 	vr, env := o.find(name)
 	if vr != nil {
-		return vr.Variable
+		return vr.load()
 	}
 	if env != nil {
 		return env.Get(name)
@@ -227,7 +280,7 @@ func (o *overlayEnviron) Get(name string) expand.Variable {
 func (o *overlayEnviron) find(name string) (*namedVariable, expand.Environ) {
 	normalized := o.normalize(name)
 	for {
-		if vr := o.values[normalized]; vr != nil {
+		if vr := o.values.get(normalized); vr != nil {
 			return vr, nil
 		}
 		parent, ok := o.parent.(*overlayEnviron)
@@ -244,8 +297,8 @@ func (o *overlayEnviron) held(name string) (expand.Variable, bool) {
 	if o == nil {
 		return expand.Variable{}, false
 	}
-	if vr := o.values[o.normalize(name)]; vr != nil {
-		return vr.Variable, true
+	if vr := o.values.get(o.normalize(name)); vr != nil {
+		return vr.load(), true
 	}
 	return expand.Variable{}, false
 }
@@ -255,7 +308,7 @@ func (o *overlayEnviron) held(name string) (expand.Variable, bool) {
 func (o *overlayEnviron) owner(name string) *overlayEnviron {
 	normalized := o.normalize(name)
 	for {
-		if _, ok := o.values[normalized]; ok || o.kind == scopeGlobal {
+		if o.kind == scopeGlobal || o.values.get(normalized) != nil {
 			return o
 		}
 		o = o.up()
@@ -303,7 +356,7 @@ func (o *overlayEnviron) setLocal(name string, vr expand.Variable) error {
 func (o *overlayEnviron) localScope(name string) *overlayEnviron {
 	normalized := o.normalize(name)
 	for o.kind == scopeTemp {
-		if _, ok := o.values[normalized]; ok {
+		if o.values.get(normalized) != nil {
 			break
 		}
 		o = o.up()
@@ -321,10 +374,10 @@ func (o *overlayEnviron) setGlobal(name string, vr expand.Variable) error {
 // outer variable of the same name.
 func (o *overlayEnviron) set(name string, vr expand.Variable) error {
 	normalized := o.normalize(name)
-	held := o.values[normalized]
+	held := o.values.get(normalized)
 	var prev expand.Variable
 	if held != nil {
-		prev = held.Variable
+		prev = held.load()
 	} else if o.parent != nil {
 		prev = o.parent.Get(name)
 	}
@@ -340,14 +393,12 @@ func (o *overlayEnviron) set(name string, vr expand.Variable) error {
 	}
 	vr.Local = prev.Local || vr.Local
 	if held != nil && !o.shared {
-		*held = namedVariable{Name: name, Variable: vr}
+		*held = namedVariable{Name: name, Variable: vr, sym: held.sym}
 		return nil
 	}
 	o.unshare()
-	if o.values == nil {
-		o.values = make(map[string]*namedVariable)
-	}
-	o.values[normalized] = &namedVariable{Name: name, Variable: vr}
+	o.values.put(normalized, &namedVariable{Name: name, Variable: vr})
+	o.syms.changed(name)
 	return nil
 }
 
@@ -362,7 +413,8 @@ func (o *overlayEnviron) unset(name string) error {
 			return fmt.Errorf("%s: %w", name, errReadOnly)
 		}
 		scope.unshare()
-		delete(scope.values, scope.normalize(name))
+		scope.values.remove(scope.normalize(name))
+		scope.syms.changed(name)
 		return nil
 	}
 	return scope.set(name, expand.Variable{})
@@ -373,7 +425,7 @@ func (o *overlayEnviron) unset(name string) error {
 func (o *overlayEnviron) localInFunc(name string) bool {
 	normalized := o.normalize(name)
 	for {
-		if vr, ok := o.values[normalized]; ok {
+		if vr := o.values.get(normalized); vr != nil {
 			return vr.Local
 		}
 		if o.kind != scopeTemp {
@@ -387,8 +439,8 @@ func (o *overlayEnviron) Each(f func(name string, vr expand.Variable) bool) {
 	if o.parent != nil {
 		o.parent.Each(f)
 	}
-	for _, vr := range o.values {
-		if !f(vr.Name, vr.Variable) {
+	for _, vr := range o.values.all {
+		if !f(vr.Name, vr.load()) {
 			return
 		}
 	}
@@ -967,7 +1019,7 @@ func (r *Runner) setString(name, val string) bool {
 	if vr == nil || vr.Kind != expand.String {
 		return false
 	}
-	vr.Str, vr.Set, vr.strBuf = val, true, nil
+	vr.setStr(val)
 	return true
 }
 
@@ -985,7 +1037,7 @@ func (r *Runner) intVar(name string) (int64, bool) {
 			if vr.Kind != expand.String || !vr.Set {
 				return 0, false
 			}
-			return expand.ParseArithmNum(vr.Str)
+			return vr.int()
 		}
 		if env == nil {
 			return 0, false
@@ -1021,12 +1073,18 @@ func (r *Runner) appendString(name, val string) bool {
 	if size < minStrBuf || size > internal.MaxExpandSize {
 		return false
 	}
+	vr.appendStr(unsafe.Slice(unsafe.StringData(val), len(val)))
+	return true
+}
+
+// appendStr adds to the end of a string which has at least [minStrBuf] bytes
+// then.
+func (vr *namedVariable) appendStr(val []byte) {
 	if vr.strBuf == nil {
-		vr.strBuf = append(make([]byte, 0, 2*size), vr.Str...)
+		vr.strBuf = append(make([]byte, 0, 2*(len(vr.Str)+len(val))), vr.Str...)
 	}
 	vr.strBuf = append(vr.strBuf, val...)
 	vr.Str = unsafe.String(unsafe.SliceData(vr.strBuf), len(vr.strBuf))
-	return true
 }
 
 // assignInPlace runs an assignment like x+=y, x[i]=y or x+=(y) if it can be
@@ -1176,6 +1234,7 @@ func (r *Runner) setFunc(name string, body *syntax.Stmt) {
 		r.Funcs = make(map[string]*syntax.Stmt, 4)
 	}
 	r.Funcs[name] = body
+	r.funcGen++
 }
 
 // assocKey expands an associative array subscript into its key.
