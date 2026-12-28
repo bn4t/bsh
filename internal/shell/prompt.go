@@ -4,14 +4,15 @@ import (
 	"bytes"
 	"context"
 	"errors"
-	"fmt"
 	"os"
-	"os/user"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 
+	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/interp"
 	"github.com/bn4t/bsh/internal/sh/syntax"
 	"github.com/bn4t/bsh/internal/term"
@@ -38,10 +39,14 @@ func asExitStatus(err error) (int, bool) {
 	return 0, false
 }
 
-// prompt renders the primary prompt: $PS1 if set, else bsh's default.
+// defaultPS1 is what interactive shells set PS1 to, as in bash. Many startup
+// files do nothing without PS1, taking it for a sign of a script.
+const defaultPS1 = `\s-\v\$ `
+
+// prompt renders the primary prompt: bsh's own unless PS1 was changed.
 func (sh *Shell) prompt() string {
-	if ps1 := sh.getVar("PS1"); ps1 != "" {
-		return sh.expandPrompt(ps1)
+	if ps1 := sh.lookupVar("PS1"); ps1.IsSet() && ps1.String() != defaultPS1 {
+		return sh.expandPrompt(ps1.String())
 	}
 	return sh.defaultPrompt()
 }
@@ -56,11 +61,11 @@ func (sh *Shell) contPrompt() string {
 func (sh *Shell) defaultPrompt() string {
 	var parts []string
 	if os.Getenv("SSH_CONNECTION") != "" {
-		parts = append(parts, promptHost.Render(shortHost()))
+		parts = append(parts, promptHost.Render(sh.expandPrompt(`\h`)))
 	}
-	parts = append(parts, promptDir.Render(tildePath(sh.runner.Dir)))
+	parts = append(parts, promptDir.Render(term.Visible(sh.tildePath(sh.runner.Dir))))
 	if br := gitBranch(sh.runner.Dir); br != "" {
-		parts = append(parts, promptGit.Render(" "+br))
+		parts = append(parts, promptGit.Render(" "+term.Visible(br)))
 	}
 	if sh.lastDuration >= 2*time.Second {
 		parts = append(parts, promptTook.Render("took "+fmtDuration(sh.lastDuration.Round(100*time.Millisecond))))
@@ -75,20 +80,9 @@ func (sh *Shell) defaultPrompt() string {
 	return strings.Join(parts, " ") + " " + arrow + " "
 }
 
-func tildePath(dir string) string {
-	home, _ := os.UserHomeDir()
-	if home != "" && (dir == home || strings.HasPrefix(dir, home+"/")) {
-		return "~" + dir[len(home):]
-	}
-	return dir
-}
-
-func shortHost() string {
-	h, _ := os.Hostname()
-	if i := strings.IndexByte(h, '.'); i > 0 {
-		h = h[:i]
-	}
-	return h
+// tildePath shortens a directory within the home directory to ~.
+func (sh *Shell) tildePath(dir string) string {
+	return expand.TildePath(dir, strings.TrimSuffix(sh.home(), "/"))
 }
 
 // gitBranch finds the current branch by reading .git/HEAD, without running git.
@@ -130,107 +124,63 @@ func gitBranch(dir string) string {
 	}
 }
 
-// expandPrompt implements bash prompt escapes (\u, \h, \w, \$, \[...\], ...)
-// followed by parameter and command substitution, like bash's promptvars.
+// expandPrompt expands a prompt like PS1 as bash does: first its escapes, such
+// as \u or \w, and then parameters and command substitutions, like with bash's
+// promptvars.
 func (sh *Shell) expandPrompt(ps string) string {
-	var b strings.Builder
-	now := time.Now()
-	for i := 0; i < len(ps); i++ {
-		c := ps[i]
-		if c != '\\' || i+1 >= len(ps) {
-			b.WriteByte(c)
-			continue
-		}
-		i++
-		switch e := ps[i]; e {
-		case 'u':
-			if u, err := user.Current(); err == nil {
-				b.WriteString(u.Username)
-			}
-		case 'h':
-			b.WriteString(shortHost())
-		case 'H':
-			h, _ := os.Hostname()
-			b.WriteString(h)
-		case 'w':
-			b.WriteString(tildePath(sh.runner.Dir))
-		case 'W':
-			w := tildePath(sh.runner.Dir)
-			if w != "~" && w != "/" {
-				w = filepath.Base(w)
-			}
-			b.WriteString(w)
-		case '$':
-			if os.Geteuid() == 0 {
-				b.WriteByte('#')
-			} else {
-				b.WriteByte('$')
-			}
-		case 'n':
-			b.WriteByte('\n')
-		case 'r':
-			b.WriteByte('\r')
-		case 'a':
-			b.WriteByte('\a')
-		case 'e':
-			b.WriteByte('\033')
-		case 's':
-			b.WriteString("bsh")
-		case 'v', 'V':
-			b.WriteString(Version)
-		case 't':
-			b.WriteString(now.Format("15:04:05"))
-		case 'T':
-			b.WriteString(now.Format("03:04:05"))
-		case '@':
-			b.WriteString(now.Format("03:04 PM"))
-		case 'A':
-			b.WriteString(now.Format("15:04"))
-		case 'd':
-			b.WriteString(now.Format("Mon Jan 02"))
-		case 'j':
-			b.WriteByte('0')
-		case '#':
-			b.WriteString(strconv.Itoa(sh.cmdNumber + 1))
-		case '!':
-			b.WriteString(strconv.Itoa(sh.cmdNumber + 1))
-		case 'l':
-			b.WriteString("tty")
-		case '[', ']':
-			// Non-printing markers: not needed, widths are measured from the
-			// rendered string.
+	info := sh.runner.PromptInfo()
+	info.Dir = sh.runner.Dir
+	info.Version, info.Release = Version, Version
+	info.Command = sh.cmdNumber + 1
+	if sh.hist != nil {
+		info.History = sh.hist.NextID // for !n
+	}
+	info.TTY = ttyName
+	text := expand.DecodePrompt(ps, info)
+	if promptExpansion(text) {
+		return sh.substitutePrompt(text)
+	}
+	return promptUnquoter.Replace(text) // as the expansion would
+}
+
+var promptUnquoter = strings.NewReplacer(`\\`, `\`, `\$`, "$", "\\`", "`", `\"`, `"`)
+
+// promptExpansion reports whether s has an expansion, rather than just the $ at
+// the end of many prompts, to save running a subshell for it.
+func promptExpansion(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
 		case '\\':
-			b.WriteByte('\\')
-		case 'D':
-			// \D{format}: strftime; support the empty format (locale time).
-			if j := strings.IndexByte(ps[i:], '}'); i+1 < len(ps) && ps[i+1] == '{' && j > 0 {
-				b.WriteString(now.Format("15:04:05"))
-				i += j
-			} else {
-				b.WriteString(`\D`)
+			i++
+		case '`':
+			return true
+		case '$':
+			if i+1 < len(s) && (isNameRune(rune(s[i+1])) || strings.IndexByte("({[?!#$@*-'\"", s[i+1]) >= 0) {
+				return true
 			}
-		case '0', '1', '2', '3':
-			// Octal escape \nnn.
-			if i+2 < len(ps) {
-				if n, err := strconv.ParseUint(ps[i:i+3], 8, 8); err == nil {
-					b.WriteByte(byte(n))
-					i += 2
+		}
+	}
+	return false
+}
+
+// ttyName returns the name of the terminal in /dev, for \l.
+var ttyName = sync.OnceValue(func() string {
+	fi, err := os.Stdin.Stat()
+	if err == nil && term.IsTerminal(os.Stdin.Fd()) {
+		for _, dir := range []string{"/dev/pts", "/dev"} {
+			entries, _ := os.ReadDir(dir)
+			for _, e := range entries {
+				if e.Type()&os.ModeCharDevice == 0 || e.Name() == "tty" {
 					continue
 				}
+				if dev, err := e.Info(); err == nil && dev.Sys().(*syscall.Stat_t).Rdev == fi.Sys().(*syscall.Stat_t).Rdev {
+					return e.Name()
+				}
 			}
-			b.WriteByte('\\')
-			b.WriteByte(e)
-		default:
-			b.WriteByte('\\')
-			b.WriteByte(e)
 		}
 	}
-	out := b.String()
-	if strings.ContainsAny(out, "$`") {
-		out = sh.substitutePrompt(out)
-	}
-	return out
-}
+	return "tty"
+})
 
 // substitutePrompt runs parameter expansion and command substitution on s
 // in a subshell, so prompt code can't change the shell's state. Like bash's
@@ -253,23 +203,11 @@ func (sh *Shell) substitutePrompt(s string) string {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	sh.setLastStatus(ctx, sub) // so $? in the prompt is the last command's
+	sub.SetLastStatus(sh.lastStatus)
 	if err := sub.Run(ctx, printf); err != nil {
 		if _, ok := asExitStatus(err); !ok {
 			return s
 		}
 	}
 	return out.String()
-}
-
-// setLastStatus makes $? equal the last command's status in r.
-func (sh *Shell) setLastStatus(ctx context.Context, r *interp.Runner) {
-	if sh.lastStatus == 0 {
-		_ = r.Run(ctx, &syntax.Stmt{Cmd: &syntax.CallExpr{Args: []*syntax.Word{{Parts: []syntax.WordPart{&syntax.Lit{Value: "true"}}}}}})
-		return
-	}
-	st, err := sh.parser.Parse(strings.NewReader(fmt.Sprintf("(exit %d)", sh.lastStatus)), "")
-	if err == nil {
-		_ = r.Run(ctx, st.Stmts[0])
-	}
 }

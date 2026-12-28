@@ -4,11 +4,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
+	"github.com/bn4t/bsh/internal/sh/syntax"
 
 	"github.com/bn4t/bsh/internal/editor"
 	"github.com/bn4t/bsh/internal/history"
@@ -112,16 +115,28 @@ func unquotePartial(s string) (string, rune) {
 
 // quoteWord escapes s for use as a shell word, inside quote if open.
 func quoteWord(s string, quote rune) string {
-	switch quote {
-	case '\'':
+	special := " \t'\"\\$`&|;<>()*?[]{}!#~"
+	switch {
+	case quote == '\'':
 		return "'" + strings.ReplaceAll(s, "'", `'\''`)
-	case '"':
-		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`, "`", "\\`").Replace(s)
+	case quote == '"':
+		special = "\\\"$`"
+	case strings.ContainsFunc(s, unicode.IsControl):
+		// A backslash before a newline would remove both.
+		if q, err := syntax.Quote(s, syntax.LangBash); err == nil {
+			return q
+		}
+	}
+	if !strings.ContainsAny(s, special) && quote == 0 {
+		return s
 	}
 	var b strings.Builder
+	if quote != 0 {
+		b.WriteRune(quote)
+	}
 	for _, r := range s {
-		if strings.ContainsRune(" \t\n'\"\\$`&|;<>()*?[]{}!#~", r) {
-			b.WriteRune('\\')
+		if strings.ContainsRune(special, r) {
+			b.WriteByte('\\')
 		}
 		b.WriteRune(r)
 	}
@@ -137,11 +152,18 @@ func (sh *Shell) complete(line string, cursor int) editor.Completion {
 	w := currentWord(rs[:cursor])
 	comp := editor.Completion{Start: w.start, End: cursor}
 
+	if i, ok := variableAt(w); ok {
+		comp.Start += len([]rune(w.raw[:i]))
+		comp.Candidates = sh.completeVars(w.raw[i:])
+		return comp
+	}
 	switch {
-	case strings.HasPrefix(w.raw, "$") && w.quote != '\'':
-		comp.Candidates = sh.completeVars(w.raw)
+	case w.cmdPos && isAssignment(w.raw):
+		comp.Start, comp.Candidates = sh.completePath(w, false, 0)
 	case w.cmdPos && !strings.ContainsRune(w.text, '/') && !strings.HasPrefix(w.text, "~"):
-		comp.Candidates = sh.completeCommands(w.text)
+		if comp.Candidates = sh.completeCommands(w.text); len(comp.Candidates) == 0 {
+			comp.Start, comp.Candidates = sh.completePath(w, true, 0)
+		}
 	default:
 		if cands, ok := sh.completeWithSpec(w, line, cursor); ok {
 			comp.Candidates = cands
@@ -152,9 +174,20 @@ func (sh *Shell) complete(line string, cursor int) editor.Completion {
 			break
 		}
 		dirsOnly := w.command == "cd" || w.command == "pushd" || w.command == "rmdir"
-		comp.Candidates = sh.completeFiles(w, dirsOnly)
+		comp.Start, comp.Candidates = sh.completePath(w, dirsOnly, 0)
 	}
 	return comp
+}
+
+// variableAt returns where a variable starts whose name is being typed.
+func variableAt(w wordAt) (int, bool) {
+	i := strings.LastIndexByte(w.raw, '$')
+	if i < 0 || w.quote == '\'' {
+		return 0, false
+	}
+	escapes := i - len(strings.TrimRight(w.raw[:i], `\`))
+	name := strings.TrimPrefix(w.raw[i+1:], "{")
+	return i, escapes%2 == 0 && strings.IndexFunc(name, func(r rune) bool { return !isNameRune(r) }) < 0
 }
 
 func (sh *Shell) completeCommands(prefix string) []editor.Candidate {
@@ -175,9 +208,7 @@ func (sh *Shell) completeCommands(prefix string) []editor.Candidate {
 	for _, b := range builtinNames {
 		add(b)
 	}
-	for _, n := range sh.cmdCache.all(sh.getVar("PATH")) {
-		add(n)
-	}
+	sh.cmdCache.find(sh.getVar("PATH"), prefix, nil, add)
 	sort.Strings(names)
 	out := make([]editor.Candidate, len(names))
 	for i, n := range names {
@@ -226,73 +257,136 @@ func (sh *Shell) completeVars(raw string) []editor.Candidate {
 	return out
 }
 
-func (sh *Shell) completeFiles(w wordAt, dirsOnly bool) []editor.Candidate {
-	text := w.text
-	dirPart, filePrefix := "", text
-	if i := strings.LastIndexByte(text, '/'); i >= 0 {
-		dirPart, filePrefix = text[:i+1], text[i+1:]
+// completePath completes a file name, and says where in the line it starts:
+// like in bash, one can also follow a = or : in the word.
+func (sh *Shell) completePath(w wordAt, dirsOnly bool, limit int) (start int, cands []editor.Candidate) {
+	cands = sh.findFiles(w, dirsOnly, limit)
+	if len(cands) > 0 {
+		return w.start, cands
 	}
-	listDir := expandTilde(dirPart)
-	if text == "~" {
+	after := 0
+	for i := 0; i < len(w.raw); i++ {
+		switch w.raw[i] {
+		case '\\':
+			i++
+		case '\'', '"':
+			quote := w.raw[i]
+			for i++; i < len(w.raw) && w.raw[i] != quote; i++ {
+				if w.raw[i] == '\\' && quote == '"' {
+					i++
+				}
+			}
+		case '=', ':':
+			after = i + 1
+		}
+	}
+	if after == 0 {
+		return w.start, nil
+	}
+	w.start += len([]rune(w.raw[:after]))
+	w.raw = w.raw[after:]
+	w.text, w.quote = unquotePartial(w.raw)
+	return w.start, sh.findFiles(w, dirsOnly, limit)
+}
+
+func (sh *Shell) completeFiles(w wordAt, dirsOnly bool) []editor.Candidate {
+	return sh.findFiles(w, dirsOnly, 0)
+}
+
+// findFiles returns the files a word may be the start of, or just some if there
+// are more than limit.
+func (sh *Shell) findFiles(w wordAt, dirsOnly bool, limit int) []editor.Candidate {
+	if w.raw == "~" {
 		// Complete "~" to the home directory itself.
 		return []editor.Candidate{{Value: "~/", Display: "~/"}}
 	}
-	if listDir == "" {
-		listDir = "."
+	filePrefix := w.text[strings.LastIndexByte(w.text, '/')+1:]
+	typedDir := w.raw[:strings.LastIndexByte(w.raw, '/')+1]
+	listDir, ok := sh.expandDir(typedDir)
+	if !ok {
+		return nil
 	}
 	if !filepath.IsAbs(listDir) {
 		listDir = filepath.Join(sh.runner.Dir, listDir)
 	}
-	entries, err := os.ReadDir(listDir)
-	if err != nil {
-		return nil
-	}
+	_, dirQuote := unquotePartial(typedDir)
+
+	sh.files.mu.Lock()
+	defer sh.files.mu.Unlock()
 	var out []editor.Candidate
-	for _, e := range entries {
-		name := e.Name()
-		if !strings.HasPrefix(name, filePrefix) {
+	for _, e := range withPrefix(sh.files.list(listDir), filePrefix) {
+		if strings.HasPrefix(e.name, ".") && !strings.HasPrefix(filePrefix, ".") {
 			continue
 		}
-		if strings.HasPrefix(name, ".") && !strings.HasPrefix(filePrefix, ".") {
-			continue
-		}
-		isDir := e.IsDir()
-		if e.Type()&os.ModeSymlink != 0 {
-			if fi, err := os.Stat(filepath.Join(listDir, name)); err == nil {
+		isDir := e.typ.IsDir()
+		if e.typ&os.ModeSymlink != 0 {
+			if fi, err := os.Stat(filepath.Join(listDir, e.name)); err == nil {
 				isDir = fi.IsDir()
 			}
 		}
 		if dirsOnly && !isDir {
 			continue
 		}
-		c := editor.Candidate{Display: name}
-		// Keep the directory part exactly as typed (e.g. "~/").
-		typedDir := ""
-		if i := strings.LastIndexByte(w.raw, '/'); i >= 0 {
-			typedDir = w.raw[:i+1]
+		quote := w.quote
+		if quote == '"' && dirQuote == 0 && strings.Contains(e.name, "!") {
+			quote = 0 // history expansion works in double quotes
 		}
-		if w.quote != 0 && !strings.ContainsRune(typedDir, w.quote) {
-			// The quote opens in the file part; re-quote the whole word.
-			c.Value = quoteWord(dirPart+name, w.quote)
-		} else if w.quote != 0 {
-			c.Value = typedDir + strings.TrimPrefix(quoteWord(name, w.quote), string(w.quote))
-		} else {
-			c.Value = typedDir + quoteWord(name, 0)
+		c := editor.Candidate{Value: quoteWord(e.name, quote), Display: e.name}
+		if dirQuote != 0 {
+			c.Value = strings.TrimPrefix(c.Value, string(dirQuote)) // already open
 		}
-		if isDir {
+		c.Value = typedDir + c.Value // exactly as typed, like ~/
+		switch {
+		case isDir:
 			c.Value += "/"
 			c.Display += "/"
-		} else {
-			if w.quote != 0 {
-				c.Suffix = string(w.quote) + " "
-			} else {
-				c.Suffix = " "
-			}
+		case quote != 0:
+			c.Suffix = string(quote) + " "
+		default:
+			c.Suffix = " "
 		}
-		out = append(out, c)
+		if out = append(out, c); len(out) == limit {
+			break
+		}
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Display < out[j].Display })
+	slices.SortFunc(out, func(a, b editor.Candidate) int { return strings.Compare(a.Display, b.Display) })
 	return out
+}
+
+// expandDir returns the directory which part of a word refers to. It fails if
+// that takes running a command.
+func (sh *Shell) expandDir(raw string) (string, bool) {
+	var b strings.Builder
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		b.WriteString(sh.home())
+		raw = raw[1:]
+	}
+	quote := byte(0)
+	for i := 0; i < len(raw); i++ {
+		switch c := raw[i]; {
+		case quote == 0 && (c == '\'' || c == '"'):
+			quote = c
+		case quote != 0 && c == quote:
+			quote = 0
+		case c == '\\' && quote != '\'' && i+1 < len(raw):
+			i++
+			b.WriteByte(raw[i])
+		case c == '`' && quote != '\'':
+			return "", false
+		case c == '$' && quote != '\'':
+			name := strings.TrimPrefix(raw[i+1:], "{")
+			braces := len(raw) - i - 1 - len(name)
+			n := strings.IndexFunc(name, func(r rune) bool { return !isNameRune(r) })
+			if n <= 0 || braces > 0 && name[n] != '}' {
+				return "", false
+			}
+			b.WriteString(sh.getVar(name[:n]))
+			i += n + 2*braces
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String(), true
 }
 
 // historyAdapter exposes the store to the editor with the shell's context.

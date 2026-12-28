@@ -3,13 +3,13 @@ package shell
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/bn4t/bsh/internal/editor"
 	"github.com/bn4t/bsh/internal/sh/syntax"
 	"github.com/bn4t/bsh/internal/term"
 )
@@ -23,25 +23,20 @@ func (sh *Shell) suggestMore(line string) (string, bool) {
 	if w.raw == "" || strings.HasPrefix(w.raw, "$") || strings.HasPrefix(w.raw, "-") {
 		return "", false
 	}
-	var cands []string
-	switch {
-	case w.cmdPos && !strings.ContainsAny(w.text, "/~"):
+	var cands []editor.Candidate
+	start := w.start
+	if w.cmdPos && !strings.ContainsAny(w.text, "/~=") {
 		if len([]rune(w.text)) < 2 {
 			return "", false // too many commands start with one letter
 		}
-		for _, c := range sh.completeCommands(w.text) {
-			cands = append(cands, c.Value)
-		}
-	default:
-		dirsOnly := w.command == "cd" || w.command == "pushd"
-		for _, c := range sh.completeFiles(w, dirsOnly) {
-			cands = append(cands, c.Value)
-		}
+		cands = sh.completeCommands(w.text)
+	} else {
+		start, cands = sh.completePath(w, w.command == "cd" || w.command == "pushd", 2)
 	}
 	if len(cands) != 1 {
 		return "", false
 	}
-	out := string(rs[:w.start]) + cands[0]
+	out := string(rs[:start]) + cands[0].Value
 	return out, strings.HasPrefix(out, line) && len(out) > len(line)
 }
 
@@ -91,12 +86,29 @@ func (sh *Shell) promptStart() string {
 		return ""
 	}
 	host, _ := os.Hostname()
-	u := url.URL{Scheme: "file", Host: host, Path: sh.runner.Dir}
-	seq := osc("133;A") + osc("7;"+u.String())
+	seq := osc("133;A") + osc("7;file://"+escapeURL(host)+escapeURL(sh.runner.Dir))
 	if sh.getVar("BSH_TITLE") != "0" {
-		seq += osc("2;" + tildePath(sh.runner.Dir))
+		seq += osc("2;" + term.Visible(sh.tildePath(sh.runner.Dir)))
 	}
 	return seq
+}
+
+// escapeURL escapes a host name or path for use in a URL. It is done by hand as
+// net/url brings a lot of code, which slows down every start of the shell.
+func escapeURL(s string) string {
+	const hex = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := range len(s) {
+		c := s[i]
+		if 'a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || strings.IndexByte("-._~/", c) >= 0 {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('%')
+			b.WriteByte(hex[c>>4])
+			b.WriteByte(hex[c&15])
+		}
+	}
+	return b.String()
 }
 
 // promptEnd marks where the command line starts, after the prompt.
@@ -115,7 +127,7 @@ func (sh *Shell) commandStart(line string) {
 	seq := osc("133;C")
 	if sh.getVar("BSH_TITLE") != "0" {
 		title, _, _ := strings.Cut(strings.TrimSpace(line), "\n")
-		seq += osc("2;" + term.Truncate(title, 60, "…"))
+		seq += osc("2;" + term.Truncate(term.Visible(title), 60, "…"))
 	}
 	os.Stdout.WriteString(seq)
 }
@@ -153,6 +165,7 @@ func (sh *Shell) closestCommand(name string) string {
 			best, bestDist = c, d
 		}
 	}
+	closer := func(c string) bool { return c != name && editDistance(name, c, bestDist) < bestDist }
 	for _, c := range sh.runner.Aliases() {
 		consider(c)
 	}
@@ -162,9 +175,7 @@ func (sh *Shell) closestCommand(name string) string {
 	for _, c := range builtinNames {
 		consider(c)
 	}
-	for _, c := range sh.cmdCache.all(sh.getVar("PATH")) {
-		consider(c)
-	}
+	sh.cmdCache.find(sh.getVar("PATH"), "", closer, consider)
 	return best
 }
 
@@ -233,7 +244,7 @@ func (sh *Shell) isPath(word string) bool {
 	if word == "" || strings.ContainsAny(word, "$`'\"*?[{\\") {
 		return false
 	}
-	p := expandTilde(word)
+	p := sh.expandTilde(word)
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(sh.runner.Dir, p)
 	}

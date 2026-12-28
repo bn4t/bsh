@@ -260,7 +260,7 @@ func TestParseNestingLimit(t *testing.T) {
 		in   func(n int) string
 	}{
 		{"Subshell", func(n int) string { return nest(n, "(\n", ":", ")\n") }},
-		{"FuncBody", func(n int) string { return nest(n, "f() ", "{ :; }", "") }},
+		{"FuncBody", func(n int) string { return nest(n, "f() {\n", ":", "\n}") }},
 		{"CmdSubst", func(n int) string { return nest(n, "$(", ":", ")") }},
 		{"ParamExp", func(n int) string { return nest(n, "${a:-", "x", "}") }},
 		{"AndChain", func(n int) string { return nest(n, ":&&\n", ":", "") }},
@@ -497,49 +497,6 @@ func init() {
 
 var errorCases = []errorCase{
 	errCase(
-		"echo \x80",
-		langErr("1:6: invalid UTF-8 encoding"),
-		flipConfirmAll, // common shells use bytes
-	),
-	errCase(
-		"\necho \x80",
-		langErr("2:6: invalid UTF-8 encoding"),
-		flipConfirmAll, // common shells use bytes
-	),
-	errCase(
-		"echo foo\x80bar",
-		langErr("1:9: invalid UTF-8 encoding"),
-		flipConfirmAll, // common shells use bytes
-	),
-	errCase(
-		"echo foo\xc3",
-		langErr("1:9: invalid UTF-8 encoding"),
-		flipConfirmAll, // common shells use bytes
-	),
-	errCase(
-		"#foo\xc3",
-		langErr("1:5: invalid UTF-8 encoding"),
-		flipConfirmAll, // common shells use bytes
-	),
-	errCase(
-		"echo a\x80",
-		langErr("1:7: invalid UTF-8 encoding"),
-		flipConfirmAll, // common shells use bytes
-	),
-	errCase(
-		"<<$\xc8\n$\xc8",
-		langErr("1:4: invalid UTF-8 encoding"),
-		flipConfirmAll, // common shells use bytes
-	),
-	errCase(
-		"echo $((foo\x80bar",
-		langErr("1:12: invalid UTF-8 encoding"),
-	),
-	errCase(
-		"z=($\\\n#\\\n\\\n$#\x91\\\n",
-		langErr("4:3: invalid UTF-8 encoding", LangBash),
-	),
-	errCase(
 		`${ `,
 		langErr("1:1: reached EOF without matching `${` with `}`", LangMirBSDKorn),
 	),
@@ -568,42 +525,21 @@ var errorCases = []errorCase{
 		langErr("1:12: statements must be separated by &, ; or a newline", LangBash|LangMirBSDKorn),
 	),
 	errCase(
-		"((foo\x80bar",
-		langErr("1:6: invalid UTF-8 encoding"),
-	),
-	errCase(
-		";\x80",
-		langErr("1:2: invalid UTF-8 encoding"),
-	),
-	errCase(
-		"${a\x80",
-		langErr("1:4: invalid UTF-8 encoding"),
-	),
-	errCase(
-		"${a#\x80",
-		langErr("1:5: invalid UTF-8 encoding"),
-	),
-	errCase(
-		"${a-'\x80",
-		langErr("1:6: invalid UTF-8 encoding"),
-	),
-	errCase(
-		"echo $((a |\x80",
-		langErr("1:12: invalid UTF-8 encoding"),
-	),
-	errCase(
 		"!",
+		langErr("1:1: `!` cannot form a statement alone", LangPOSIX|LangMirBSDKorn|LangZsh),
+	),
+	errCase(
+		"! & foo",
 		langErr("1:1: `!` cannot form a statement alone"),
 	),
 	errCase(
 		"! !",
-		langErr("1:1: cannot negate a command multiple times"),
-		flipConfirm(LangBash), // bash allows lone `!`, unlike dash, mksh, and us.
+		langErr("1:1: cannot negate a command multiple times", LangPOSIX|LangMirBSDKorn|LangZsh),
 	),
 	errCase(
 		"! ! foo",
-		langErr("1:1: cannot negate a command multiple times"),
-		flipConfirm(LangBash|LangMirBSDKorn), // bash allows lone `!`, unlike dash, mksh, and us.
+		langErr("1:1: cannot negate a command multiple times", LangPOSIX|LangMirBSDKorn|LangZsh),
+		flipConfirm(LangMirBSDKorn),
 	),
 	errCase(
 		"}",
@@ -680,6 +616,7 @@ var errorCases = []errorCase{
 		">f { foo; }",
 		langErr("1:1: redirects before compound commands are a zsh feature; tried parsing as LANG"),
 		langErr("", LangZsh),
+		langErr("1:11: `}` can only be used to close a block", langBashLike),
 	),
 	errCase(
 		">f foo() { bar; }",
@@ -690,6 +627,7 @@ var errorCases = []errorCase{
 		">f if foo; then bar; fi",
 		langErr("1:1: redirects before compound commands are a zsh feature; tried parsing as LANG"),
 		langErr("", LangZsh),
+		langErr("1:12: `then` can only be used in an `if`", langBashLike),
 	),
 	errCase(
 		"if done; then b; fi",
@@ -1635,7 +1573,7 @@ var errorCases = []errorCase{
 	),
 	errCase(
 		"<<$bar\n$bar",
-		langErr("1:3: expansions not allowed in heredoc words"),
+		langErr("1:3: expansions not allowed in heredoc words", LangPOSIX|LangMirBSDKorn|LangZsh),
 		flipConfirmAll, // we are stricter
 	),
 	errCase(
@@ -1651,7 +1589,7 @@ var errorCases = []errorCase{
 
 	errCase(
 		"<<$-\n$-",
-		langErr("1:3: expansions not allowed in heredoc words"),
+		langErr("1:3: expansions not allowed in heredoc words", LangPOSIX|LangMirBSDKorn|LangZsh),
 		flipConfirmAll, // we are stricter
 	),
 	errCase(
@@ -1661,7 +1599,7 @@ var errorCases = []errorCase{
 	),
 	errCase(
 		"<<\"$bar\"\n$bar",
-		langErr("1:4: expansions not allowed in heredoc words"),
+		langErr("1:4: expansions not allowed in heredoc words", LangPOSIX|LangMirBSDKorn|LangZsh),
 		flipConfirmAll, // we are stricter
 	),
 	errCase(
@@ -1912,12 +1850,11 @@ var errorCases = []errorCase{
 	),
 	errCase(
 		"a=([i)",
-		langErr("1:4: reached `)` without matching `[` with `]`", LangBash),
-		langErr("1:4: reached EOF without matching `[` with `]`", LangZsh),
+		langErr("1:4: reached EOF without matching `[` with `]`", LangBash|LangZsh),
 	),
 	errCase(
 		"a=([i])",
-		langErr("1:4: `[x]` must be followed by `=`", LangBash|LangZsh),
+		langErr("1:4: `[x]` must be followed by `=`", LangZsh),
 		flipConfirmAll, // TODO: why is this valid?
 	),
 	errCase(
@@ -1954,7 +1891,7 @@ var errorCases = []errorCase{
 	),
 	errCase(
 		"function foo(",
-		langErr("1:1: `function foo(` must be followed by `)`", LangBash|LangMirBSDKorn|LangZsh),
+		langErr("1:1: `function foo(` must be followed by `)`", LangMirBSDKorn|LangZsh),
 	),
 	errCase(
 		"function `function",
@@ -2007,8 +1944,8 @@ var errorCases = []errorCase{
 	),
 	errCase(
 		"echo $((a[b))",
-		langErr("1:10: reached `)` without matching `[` with `]`", LangBash|LangMirBSDKorn),
-		langErr("1:10: reached EOF without matching `[` with `]`", LangZsh),
+		langErr("1:10: reached `)` without matching `[` with `]`", LangMirBSDKorn),
+		langErr("1:10: reached EOF without matching `[` with `]`", LangBash|LangZsh),
 	),
 	errCase(
 		"echo $((a[]))",
@@ -2054,8 +1991,7 @@ var errorCases = []errorCase{
 	),
 	errCase(
 		"time ! foo",
-		langErr("1:6: `!` can only be used in full statements", LangBash|LangMirBSDKorn|LangZsh),
-		flipConfirm(LangBash), // TODO: why is this valid?
+		langErr("1:6: `!` can only be used in full statements", LangMirBSDKorn|LangZsh),
 	),
 	errCase(
 		"coproc",

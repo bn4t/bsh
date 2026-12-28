@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -49,6 +50,8 @@ const (
 
 	// maxFrame limits the size of a payload, as a sanity check.
 	maxFrame = 1 << 30
+	// readSize is how much is read at once.
+	readSize = 1 << 20
 	// rewriteFrame is about how large frames are in a rewritten file.
 	rewriteFrame = 256 << 10
 
@@ -56,7 +59,8 @@ const (
 )
 
 var (
-	crcTable = crc32.MakeTable(crc32.Castagnoli)
+	// Most shells never need it, as only interactive ones use the history.
+	crcTable = sync.OnceValue(func() *crc32.Table { return crc32.MakeTable(crc32.Castagnoli) })
 
 	errNotLog = errors.New("not a bsh history file")
 	errItem   = errors.New("malformed history item")
@@ -89,18 +93,28 @@ func (l *logFile) open() error {
 		f.Close()
 		return err
 	}
-	var magic [len(logMagic)]byte
-	if n, err := f.ReadAt(magic[:], 0); err != nil && err != io.EOF {
+	if err := checkMagic(f); err != nil || !info.Mode().IsRegular() {
+		if err == nil {
+			err = errNotLog
+		}
 		f.Close()
-		return err
-	} else if string(magic[:n]) != logMagic[:n] {
-		f.Close()
-		return fmt.Errorf("%s: %w", l.path, errNotLog)
+		return fmt.Errorf("%s: %w", l.path, err)
 	}
 	if l.f != nil {
 		l.f.Close()
 	}
 	l.f, l.info, l.off = f, info, headerSize
+	return nil
+}
+
+// checkMagic checks that f starts like a history file, or is empty.
+func checkMagic(f *os.File) error {
+	var magic [len(logMagic)]byte
+	if n, err := f.ReadAt(magic[:], 0); err != nil && err != io.EOF {
+		return err
+	} else if string(magic[:n]) != logMagic[:n] {
+		return errNotLog
+	}
 	return nil
 }
 
@@ -168,20 +182,40 @@ func (l *logFile) setStamp(stamp uint64) error {
 	return err
 }
 
-// read calls fn for the payload of each new frame since the last call.
-func (l *logFile) read(fn func(payload []byte) error) error {
+// read calls fn for the payload of each new frame since the last call. If there
+// is something to read, it first calls expect with the size.
+func (l *logFile) read(expect func(size int), fn func(payload []byte) error) error {
 	info, err := l.f.Stat()
 	if err != nil || info.Size() <= l.off {
 		return err
 	}
-	buf := make([]byte, info.Size()-l.off)
-	n, err := l.f.ReadAt(buf, l.off)
-	if err != nil && err != io.EOF {
-		return err
-	}
-	buf = buf[:n]
-	for len(buf) > 0 {
+	end := info.Size()
+	expect(int(end - l.off))
+	var mem, buf []byte // buf is the part of mem that starts at l.off
+	for l.off < end {
 		payload := frameAt(buf)
+		if payload == nil && int64(len(buf)) < end-l.off {
+			// Read on, reusing the memory: the history may be large.
+			want := int64(readSize)
+			if size := frameLen(buf); size > len(buf) {
+				want = max(want, int64(size))
+			} else if size > 0 {
+				want = end - l.off // the frame is damaged; see below
+			}
+			want = min(want, end-l.off)
+			if int64(len(mem)) < want {
+				mem = make([]byte, want)
+			}
+			have := copy(mem, buf)
+			n, err := l.f.ReadAt(mem[have:want], l.off+int64(have))
+			if err != nil && err != io.EOF {
+				return err
+			}
+			if buf = mem[:have+n]; n == 0 {
+				end = l.off + int64(len(buf)) // the file became shorter
+			}
+			continue
+		}
 		if payload == nil {
 			// Either the end is incomplete, or something damaged the file.
 			// In the latter case, go on with the next intact frame.
@@ -205,6 +239,15 @@ func (l *logFile) read(fn func(payload []byte) error) error {
 	return nil
 }
 
+// frameLen returns how long the frame at the start of b says it is, or 0 if
+// that isn't known yet.
+func frameLen(b []byte) int {
+	if len(b) <= frameSize {
+		return 0
+	}
+	return frameSize + int(min(binary.LittleEndian.Uint32(b), maxFrame))
+}
+
 // frameAt returns the payload of the frame at the start of b, or nil if there
 // is no intact one.
 func frameAt(b []byte) []byte {
@@ -219,7 +262,7 @@ func frameAt(b []byte) []byte {
 	if kind := payload[0]; kind != itemEntry && kind != itemState {
 		return nil
 	}
-	if crc32.Checksum(payload, crcTable) != binary.LittleEndian.Uint32(b[4:]) {
+	if crc32.Checksum(payload, crcTable()) != binary.LittleEndian.Uint32(b[4:]) {
 		return nil
 	}
 	return payload
@@ -227,7 +270,7 @@ func frameAt(b []byte) []byte {
 
 func appendFrame(b, payload []byte) []byte {
 	b = binary.LittleEndian.AppendUint32(b, uint32(len(payload)))
-	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(payload, crcTable))
+	b = binary.LittleEndian.AppendUint32(b, crc32.Checksum(payload, crcTable()))
 	return append(b, payload...)
 }
 

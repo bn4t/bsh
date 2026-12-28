@@ -101,6 +101,11 @@ func (sh *Shell) openHistory() bool {
 }
 
 func (sh *Shell) historyBuiltin(ctx context.Context, stdout, stderr io.Writer, cwd string, args []string) error {
+	if len(args) > 0 && len(args[0]) > 1 && args[0][0] == '-' && strings.Trim(args[0][1:], "anrw") == "" {
+		// Bash needs these to share its history between shells, such as in
+		// PROMPT_COMMAND, which bsh always does.
+		return nil
+	}
 	if !sh.openHistory() {
 		fmt.Fprintln(stderr, "history: history is not enabled in this shell")
 		return interp.ExitStatus(1)

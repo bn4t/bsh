@@ -91,6 +91,9 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "Append": {
+                    "type": "boolean"
+                },
                 "Comments": {
                     "type": "array",
                     "items": {
@@ -584,6 +587,9 @@
             "type": "object",
             "additionalProperties": false,
             "properties": {
+                "Aliased": {
+                    "type": "boolean"
+                },
                 "Backquotes": {
                     "type": "boolean"
                 },

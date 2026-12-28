@@ -120,7 +120,7 @@ func decodeKey(b []byte, final bool) (Key, int) {
 				}
 				return Key{}, 0
 			}
-			if name, ok := ss3Keys[b[2]]; ok {
+			if name := ss3Key(b[2]); name != "" {
 				return Key{Name: name}, 3
 			}
 			return Key{Name: "unknown"}, 3
@@ -142,7 +142,7 @@ func decodeKey(b []byte, final bool) (Key, int) {
 		return Key{Name: "alt+" + k.Name}, n + 1
 	}
 	if c < 0x20 || c == 0x7f {
-		return Key{Name: controlNames[c]}, 1
+		return Key{Name: controlName(c)}, 1
 	}
 	if !utf8.FullRune(b) {
 		if final {
@@ -161,33 +161,74 @@ func decodeKey(b []byte, final bool) (Key, int) {
 	return Key{Name: s, Text: s}, size
 }
 
-var controlNames = func() [128]string {
-	var n [128]string
-	for c := byte(1); c <= 26; c++ {
-		n[c] = "ctrl+" + string(rune('a'+c-1))
+// The names are looked up with functions rather than in maps, which would be
+// built whenever the shell starts.
+
+// controlName returns the name of a control character.
+func controlName(c byte) string {
+	switch c {
+	case 0:
+		return "ctrl+space"
+	case '\r':
+		return "enter"
+	case '\t':
+		return "tab"
+	case 0x1c:
+		return `ctrl+\`
+	case 0x1d:
+		return "ctrl+]"
+	case 0x1e:
+		return "ctrl+^"
+	case 0x1f:
+		return "ctrl+_"
+	case 0x7f:
+		return "backspace"
 	}
-	n[0] = "ctrl+space"
-	n['\r'] = "enter"
-	n['\t'] = "tab"
-	n[0x1c] = `ctrl+\`
-	n[0x1d] = "ctrl+]"
-	n[0x1e] = "ctrl+^"
-	n[0x1f] = "ctrl+_"
-	n[0x7f] = "backspace"
-	return n
-}()
-
-var ss3Keys = map[byte]string{
-	'A': "up", 'B': "down", 'C': "right", 'D': "left", 'H': "home", 'F': "end",
-	'P': "f1", 'Q': "f2", 'R': "f3", 'S': "f4", 'M': "enter",
+	return "ctrl+" + string(rune('a'+c-1))
 }
 
-var csiFinalKeys = map[byte]string{
-	'A': "up", 'B': "down", 'C': "right", 'D': "left", 'H': "home", 'F': "end",
-	'P': "f1", 'Q': "f2", 'R': "f3", 'S': "f4", 'Z': "shift+tab",
+// ss3Key names the key which sends ESC O c.
+func ss3Key(c byte) string {
+	if c == 'M' {
+		return "enter"
+	}
+	if c == 'Z' {
+		return ""
+	}
+	return csiFinalKey(c)
 }
 
-var csiTildeKeys = map[int]string{
+// csiFinalKey names the key whose sequence ends with c.
+func csiFinalKey(c byte) string {
+	switch c {
+	case 'A':
+		return "up"
+	case 'B':
+		return "down"
+	case 'C':
+		return "right"
+	case 'D':
+		return "left"
+	case 'H':
+		return "home"
+	case 'F':
+		return "end"
+	case 'P':
+		return "f1"
+	case 'Q':
+		return "f2"
+	case 'R':
+		return "f3"
+	case 'S':
+		return "f4"
+	case 'Z':
+		return "shift+tab"
+	}
+	return ""
+}
+
+// csiTildeKeys names the keys which send ESC [ number ~.
+var csiTildeKeys = [...]string{
 	1: "home", 2: "insert", 3: "delete", 4: "end", 5: "pgup", 6: "pgdown",
 	7: "home", 8: "end", 15: "f5", 17: "f6", 18: "f7", 19: "f8", 20: "f9",
 	21: "f10", 23: "f11", 24: "f12",
@@ -220,7 +261,9 @@ func decodeCSI(b []byte, final bool) (Key, int) {
 	var name string
 	switch fin {
 	case '~':
-		name = csiTildeKeys[num(0)]
+		if code := num(0); code >= 0 && code < len(csiTildeKeys) {
+			name = csiTildeKeys[code]
+		}
 	case 'u': // fixterms/kitty: CSI codepoint ; modifiers u
 		code := num(0)
 		switch code {
@@ -238,7 +281,7 @@ func decodeCSI(b []byte, final bool) (Key, int) {
 			}
 		}
 	default:
-		name = csiFinalKeys[fin]
+		name = csiFinalKey(fin)
 	}
 	if name == "" {
 		return Key{Name: "unknown"}, n

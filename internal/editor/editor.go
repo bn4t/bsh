@@ -62,7 +62,8 @@ type Config struct {
 type Request struct {
 	Line        string
 	Interrupted bool // Ctrl-C: the line was abandoned
-	EOF         bool // Ctrl-D on an empty line
+	EOF         bool // Ctrl-D on an empty line, or the terminal is gone
+	Typed       bool // with EOF: it was Ctrl-D
 }
 
 // Response tells the editor what to do after a request was handled.
@@ -83,7 +84,9 @@ type cmd func() any
 type compState struct {
 	start, end int
 	cands      []Candidate
-	sel        int // -1: nothing selected yet
+	labels     []string // the candidates as shown
+	width      int      // of the widest label
+	sel        int      // -1: nothing selected yet
 }
 
 type searchState struct {
@@ -120,7 +123,9 @@ type model struct {
 	histSaved  string
 	histLoaded bool
 
-	killed string // last killed text, for Ctrl-Y
+	killed   string // last killed text, for Ctrl-Y
+	killing  bool   // the last key killed text, which the next kill adds to
+	verbatim bool   // Ctrl-V was pressed: insert the next key as it is
 
 	undo       []snapshot // states to go back to with Ctrl-_
 	lastTyping bool       // the last edit typed a character, merged into one undo step
@@ -156,6 +161,7 @@ func (m *model) reset(cfg Config) {
 	m.pos = len(m.buf)
 	m.histIdx, m.histLoaded, m.histItems = -1, false, nil
 	m.undo, m.lastTyping, m.ctrlX, m.lastArgIdx = nil, false, false, -1
+	m.killing, m.verbatim = false, false
 	m.comp, m.search = nil, nil
 	m.done, m.doneSuffix = nil, ""
 	m.updateSuggestion()
@@ -237,7 +243,16 @@ func (m *model) deleteRange(a, b int, kill bool) {
 		return
 	}
 	if kill {
-		m.killed = string(m.buf[a:b])
+		text := string(m.buf[a:b])
+		switch {
+		case !m.killing:
+			m.killed = text
+		case a < m.pos:
+			m.killed = text + m.killed
+		default:
+			m.killed += text
+		}
+		m.killing = true
 	}
 	m.buf = append(m.buf[:a:a], m.buf[b:]...)
 	if m.pos > b {
@@ -328,7 +343,11 @@ func (m *model) updateEdit(msg term.Key) cmd {
 		m.lastArgIdx = -1
 	}
 	before := snapshot{m.text(), m.pos}
+	killed := m.killed
 	c := m.editKey(msg)
+	if m.killed == killed {
+		m.killing = false
+	}
 	if m.text() != before.text {
 		typing := msg.Text != "" && msg.Text != " "
 		if !typing || !m.lastTyping {
@@ -372,7 +391,7 @@ func (m *model) yankLastArg() {
 		m.lastArgIdx++
 	}
 	for ; m.lastArgIdx < len(m.lastArgItems); m.lastArgIdx++ {
-		words := shellWords(m.lastArgItems[m.lastArgIdx])
+		words := history.Words(m.lastArgItems[m.lastArgIdx])
 		if len(words) > 0 {
 			w := words[len(words)-1]
 			m.insert(w)
@@ -382,55 +401,6 @@ func (m *model) yankLastArg() {
 	}
 	m.lastArgIdx = len(m.lastArgItems) - 1 // stay at the oldest
 	m.lastArgLen = 0
-}
-
-// shellWords splits a command line into words the way history expansion
-// sees them: quotes are kept, and operators are words of their own.
-func shellWords(line string) []string {
-	var words []string
-	var cur strings.Builder
-	flush := func() {
-		if cur.Len() > 0 {
-			words = append(words, cur.String())
-			cur.Reset()
-		}
-	}
-	var quote rune
-	rs := []rune(line)
-	for i := 0; i < len(rs); i++ {
-		c := rs[i]
-		switch {
-		case quote != 0:
-			cur.WriteRune(c)
-			if c == quote {
-				quote = 0
-			} else if c == '\\' && quote == '"' && i+1 < len(rs) {
-				i++
-				cur.WriteRune(rs[i])
-			}
-		case c == '\'' || c == '"':
-			quote = c
-			cur.WriteRune(c)
-		case c == '\\' && i+1 < len(rs):
-			cur.WriteRune(c)
-			i++
-			cur.WriteRune(rs[i])
-		case c == ' ' || c == '\t' || c == '\n':
-			flush()
-		case strings.ContainsRune("|&;<>()", c):
-			flush()
-			op := string(c)
-			for i+1 < len(rs) && strings.ContainsRune("|&;<>", rs[i+1]) && len(op) < 3 {
-				i++
-				op += string(rs[i])
-			}
-			words = append(words, op)
-		default:
-			cur.WriteRune(c)
-		}
-	}
-	flush()
-	return words
 }
 
 func (m *model) editKey(msg term.Key) cmd {
@@ -482,23 +452,21 @@ func (m *model) editKey(msg term.Key) cmd {
 		return m.finish(Request{Interrupted: true}, "^C")
 	case "ctrl+d":
 		if len(m.buf) == 0 {
-			return m.finish(Request{EOF: true}, "exit")
+			return m.finish(Request{EOF: true, Typed: true}, "")
 		}
-		m.deleteRange(m.pos, m.pos+1, false)
+		m.deleteRange(m.pos, charRight(m.buf, m.pos), false)
 	case "backspace", "ctrl+h":
-		m.deleteRange(m.pos-1, m.pos, false)
+		m.deleteRange(charLeft(m.buf, m.pos), m.pos, false)
 	case "delete":
-		m.deleteRange(m.pos, m.pos+1, false)
+		m.deleteRange(m.pos, charRight(m.buf, m.pos), false)
 	case "left", "ctrl+b":
-		if m.pos > 0 {
-			m.pos--
-		}
+		m.pos = charLeft(m.buf, m.pos)
 		m.suggestion = ""
 	case "right", "ctrl+f":
 		if g := m.ghost(); g != "" {
 			m.acceptSuggestion(len([]rune(g)))
-		} else if m.pos < len(m.buf) {
-			m.pos++
+		} else {
+			m.pos = charRight(m.buf, m.pos)
 		}
 	case "home", "ctrl+a":
 		m.pos, _ = lineBounds(m.buf, m.pos)
@@ -546,6 +514,8 @@ func (m *model) editKey(msg term.Key) cmd {
 			m.pos = p + 1
 			m.edited()
 		}
+	case "ctrl+v":
+		m.verbatim = true
 	case "ctrl+l":
 		m.clearScreen = true
 	case "up", "ctrl+p":
@@ -679,6 +649,11 @@ func (m *model) complete() {
 		end = m.replaceRange(c.Start, c.End, lcp)
 	}
 	m.comp = &compState{start: c.Start, end: end, cands: c.Candidates, sel: -1}
+	for _, cand := range c.Candidates {
+		label := term.Visible(cand.Display)
+		m.comp.labels = append(m.comp.labels, label)
+		m.comp.width = max(m.comp.width, term.StringWidth(label))
+	}
 	m.histIdx = -1
 	m.suggestion = ""
 }
@@ -776,8 +751,9 @@ func (m *model) updateSearch(msg term.Key) cmd {
 		s.sel = max(s.sel, 0)
 	case "backspace", "ctrl+h":
 		if s.pos > 0 {
-			s.query = append(s.query[:s.pos-1], s.query[s.pos:]...)
-			s.pos--
+			start := charLeft(s.query, s.pos)
+			s.query = append(s.query[:start], s.query[s.pos:]...)
+			s.pos = start
 			s.sel = 0
 			return m.runSearch()
 		}
@@ -793,9 +769,7 @@ func (m *model) updateSearch(msg term.Key) cmd {
 		s.sel = 0
 		return m.runSearch()
 	case "left", "ctrl+b":
-		if s.pos > 0 {
-			s.pos--
-		}
+		s.pos = charLeft(s.query, s.pos)
 	case "ctrl+a", "home":
 		s.pos = 0
 	case "ctrl+e", "end":
@@ -845,15 +819,4 @@ func itoa(n int) string {
 		n /= 10
 	}
 	return string(b[i:])
-}
-
-// wrapCursor returns the cell position at the end of s once wrapped at width.
-func wrapCursor(s string, width int) (x, y int) {
-	lines := strings.Split(term.Wrap(s, width), "\n")
-	y = len(lines) - 1
-	x = term.StringWidth(lines[y])
-	if x >= width {
-		x, y = 0, y+1
-	}
-	return x, y
 }

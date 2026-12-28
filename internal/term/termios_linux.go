@@ -10,10 +10,11 @@ import (
 const (
 	ioctlGetTermios = syscall.TCGETS
 	ioctlSetTermios = syscall.TCSETS
+	ioctlInputSize  = syscall.TIOCINQ
 )
 
 // Poll waits for up to timeout milliseconds, or forever if it's negative, for
-// events on any of fds, returning how many have any.
+// input on any of fds, returning how many have any.
 func Poll(fds []PollFd, timeout int) (int, error) {
 	// Newer architectures don't have the poll system call.
 	var ts *syscall.Timespec

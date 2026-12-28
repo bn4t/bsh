@@ -55,6 +55,8 @@ func (r *Runner) awaitOwnSignal(sig syscall.Signal, before uint64) bool {
 // conditions EXIT, ERR, DEBUG and RETURN. An empty command ignores a signal.
 type trap struct {
 	cmd   string
+	file  *syntax.File // cmd parsed, unless err is set
+	err   error
 	depth int    // the call depth it was set at; ERR and DEBUG apply there and above
 	frame uint64 // the function call it was set in; RETURN applies to that call
 }
@@ -83,13 +85,21 @@ func trapName(s string) (string, bool) {
 // sigTraps receives the signals which have traps, to run them between
 // commands like bash does.
 type sigTraps struct {
-	ch      chan os.Signal
-	wake    chan struct{} // gets a token when a signal arrives, for wait
+	ch      chan os.Signal // nil until there is a signal to catch
+	wake    chan struct{}  // gets a token when a signal arrives, for wait
 	any     atomic.Bool
 	mu      sync.Mutex
 	pending []syscall.Signal
 	ignored map[syscall.Signal]bool // ignored with signal.Ignore, to undo
 	catch   []syscall.Signal        // what ch is notified of
+
+	// The rest is for [signalShell]: whether a signal has a trap, or is
+	// ignored if false, the signal which ended the shell, if any, and how to
+	// also end the programs it runs.
+	trapped map[syscall.Signal]bool
+	killed  syscall.Signal
+	cancel  context.CancelCauseFunc
+
 	// defaults were ignored and then reset with trap - SIG. The Go
 	// runtime can't give such a signal its default disposition back, so
 	// it stays caught, and DefaultSignalHandler acts on it.
@@ -111,12 +121,16 @@ func SetDefaultSignalHandler(f func(os.Signal)) {
 }
 
 func newSigTraps() *sigTraps {
-	s := &sigTraps{
-		ch:       make(chan os.Signal, 16),
+	return &sigTraps{
 		wake:     make(chan struct{}, 1),
 		ignored:  map[syscall.Signal]bool{},
 		defaults: map[syscall.Signal]bool{},
 	}
+}
+
+// listen starts to handle the signals which ch is notified of.
+func (s *sigTraps) listen() {
+	s.ch = make(chan os.Signal, 16)
 	go func() {
 		for sig := range s.ch {
 			ss, ok := sig.(syscall.Signal)
@@ -134,17 +148,152 @@ func newSigTraps() *sigTraps {
 				continue
 			}
 			s.mu.Lock()
-			s.pending = append(s.pending, ss)
+			s.add(ss)
 			s.mu.Unlock()
-			s.any.Store(true)
 			signalsCaught.Add(1)
-			select {
-			case s.wake <- struct{}{}:
-			default:
-			}
 		}
 	}()
-	return s
+}
+
+// add records a signal for the shell to act on. s.mu must be held.
+func (s *sigTraps) add(sig syscall.Signal) {
+	s.pending = append(s.pending, sig)
+	s.any.Store(true)
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+// close stops catching signals, as the shell is done.
+func (s *sigTraps) close() {
+	if s.ch == nil {
+		return
+	}
+	signal.Stop(s.ch)
+	close(s.ch)
+	catchingMu.Lock()
+	for _, sig := range s.catch {
+		catching[sig]--
+	}
+	catchingMu.Unlock()
+	s.catch = nil
+}
+
+// lastShellPid is the last process ID made up for a subshell, which is a
+// goroutine. They are larger than any which the system uses.
+var lastShellPid atomic.Int64
+
+func init() { lastShellPid.Store(1 << 22) }
+
+// shells are the running subshells with a made up process ID.
+var shells struct {
+	sync.Mutex
+	byPid map[int]*sigTraps
+}
+
+// shellPid returns the shell's process ID, for BASHPID.
+func (r *Runner) shellPid() int {
+	if r.pid == 0 {
+		if !r.forked {
+			return os.Getpid()
+		}
+		r.setPid(int(lastShellPid.Add(1)), nil)
+	}
+	return r.pid
+}
+
+// setPid lets the kill builtin signal a subshell by a made up process ID.
+func (r *Runner) setPid(pid int, cancel context.CancelCauseFunc) {
+	if r.sigs == nil {
+		r.sigs = newSigTraps()
+	}
+	r.pid = pid
+	r.sigs.cancel = cancel
+	r.recordTraps()
+	shells.Lock()
+	defer shells.Unlock()
+	if shells.byPid == nil {
+		shells.byPid = make(map[int]*sigTraps)
+	}
+	shells.byPid[pid] = r.sigs
+}
+
+// sigBit returns a signal as a member of a set of signals.
+func sigBit(sig syscall.Signal) uint64 { return 1 << sig }
+
+// processIgnores are the signals which the process ignores due to a trap.
+var processIgnores atomic.Uint64
+
+// recordTraps updates [sigTraps.trapped] and [Runner.ignores].
+func (r *Runner) recordTraps() {
+	trapped := make(map[syscall.Signal]bool)
+	if r.background {
+		// Like in bash, unless they have a trap.
+		trapped[syscall.SIGINT], trapped[syscall.SIGQUIT] = false, false
+	}
+	for name, t := range r.traps {
+		if sig, ok := signalByName(name); ok && name != "EXIT" && !slices.Contains(pseudoTraps, name) {
+			trapped[sig] = t.cmd != ""
+		}
+	}
+	r.ignores = 0
+	for sig, trap := range trapped {
+		if !trap && signalName(sig) != "CHLD" {
+			r.ignores |= sigBit(sig)
+		}
+	}
+	r.sigs.mu.Lock()
+	r.sigs.trapped = trapped
+	r.sigs.mu.Unlock()
+}
+
+// signalShell sends a signal to a subshell, reporting whether there is one
+// with the given process ID.
+func signalShell(pid int, sig syscall.Signal) bool {
+	shells.Lock()
+	s := shells.byPid[pid]
+	shells.Unlock()
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch trapped, ok := s.trapped[sig]; {
+	case sig == 0:
+	case trapped && signalName(sig) != "KILL":
+		s.add(sig)
+	case ok && signalName(sig) != "KILL": // ignored
+	case terminates(sig):
+		s.killed = sig
+		s.add(sig)
+		if s.cancel != nil {
+			s.cancel(killSignal(sig))
+		}
+	}
+	return true
+}
+
+// releaseSignals stops handling signals once a subshell is done.
+func (r *Runner) releaseSignals() {
+	if r.pid != 0 {
+		shells.Lock()
+		delete(shells.byPid, r.pid)
+		shells.Unlock()
+	}
+	if r.sigs != nil {
+		r.sigs.close()
+	}
+}
+
+// killedBy returns the signal which ended the shell, if any.
+func (r *Runner) killedBy() syscall.Signal {
+	if r.sigs == nil {
+		return 0
+	}
+	r.sigs.mu.Lock()
+	defer r.sigs.mu.Unlock()
+	return r.sigs.killed
 }
 
 // take returns the signals received since the last call.
@@ -164,6 +313,12 @@ func (s *sigTraps) take() []syscall.Signal {
 // setTrap sets or, with remove, resets the trap for a normalized name.
 func (r *Runner) setTrap(name, cmd string, remove bool) {
 	r.parentTraps = nil
+	if sig, ok := signalByName(name); ok && !r.interactive && SignalIgnored(syscall.Signal(sig)) {
+		return
+	}
+	if name == "EXIT" {
+		needSignals()
+	}
 	r.traps = maps.Clone(r.traps) // shared with subshells
 	if remove {
 		delete(r.traps, name)
@@ -171,7 +326,9 @@ func (r *Runner) setTrap(name, cmd string, remove bool) {
 		if r.traps == nil {
 			r.traps = map[string]trap{}
 		}
-		r.traps[name] = trap{cmd: cmd, depth: r.callDepth, frame: r.frame}
+		t := trap{cmd: cmd, depth: r.callDepth, frame: r.frame}
+		t.file, t.err = newParser().Parse(strings.NewReader(cmd), name+" trap")
+		r.traps[name] = t
 	}
 	if name != "EXIT" && !slices.Contains(pseudoTraps, name) {
 		r.updateSignals()
@@ -187,13 +344,16 @@ func (r *Runner) updateSignals() {
 		r.sigs = newSigTraps()
 	}
 	s := r.sigs
-	signal.Stop(s.ch)
+	r.recordTraps()
 	var catch []os.Signal
 	ignore := map[syscall.Signal]bool{}
 	for name, t := range r.traps {
 		sig, ok := signalByName(name)
 		if !ok || sig == 0 || name == "EXIT" || slices.Contains(pseudoTraps, name) {
 			continue
+		}
+		if t.cmd == "" && name == "CHLD" {
+			continue // or else the system would keep exit statuses to itself
 		}
 		if t.cmd == "" && !r.interactive {
 			ignore[sig] = true
@@ -207,6 +367,7 @@ func (r *Runner) updateSignals() {
 			// Undoing signal.Ignore would leave the signal ignored, also
 			// by programs started later; keep it caught instead.
 			delete(s.ignored, sig)
+			processIgnores.And(^sigBit(sig))
 			s.defaults[sig] = true
 		}
 	}
@@ -219,9 +380,20 @@ func (r *Runner) updateSignals() {
 		catch = append(catch, sig)
 	}
 	s.mu.Unlock()
+	if r.forked && canIgnoreInPrograms {
+		clear(ignore) // only the shell's programs do; see [Runner.ignores]
+	}
+	if maps.Equal(ignore, s.ignored) && len(catch) == len(s.catch) &&
+		!slices.ContainsFunc(catch, func(sig os.Signal) bool { return !slices.Contains(s.catch, sig.(syscall.Signal)) }) {
+		return // only the command of a trap changed
+	}
+	if s.ch != nil {
+		signal.Stop(s.ch)
+	}
 	for sig := range ignore {
 		signal.Ignore(sig)
 		s.ignored[sig] = true
+		processIgnores.Or(sigBit(sig))
 	}
 	catchingMu.Lock()
 	for _, sig := range s.catch {
@@ -234,6 +406,9 @@ func (r *Runner) updateSignals() {
 	}
 	catchingMu.Unlock()
 	if len(catch) > 0 {
+		if s.ch == nil {
+			s.listen()
+		}
 		signal.Notify(s.ch, catch...)
 	}
 }
@@ -243,30 +418,34 @@ func (r *Runner) runPendingTraps(ctx context.Context) {
 	if r.sigs == nil || !r.sigs.any.Load() || r.handlingTrap {
 		return
 	}
-	for _, sig := range r.sigs.take() {
+	pending := r.sigs.take()
+	if sig := r.killedBy(); sig != 0 {
+		r.exit = exitStatus{code: 128 + uint8(sig), exiting: true}
+		return
+	}
+	for _, sig := range pending {
 		name := signalName(sig)
-		if t, ok := r.traps[name]; ok && t.cmd != "" {
-			r.runTrap(ctx, t.cmd, name)
-		}
+		r.runTrap(ctx, r.traps[name], name)
 	}
 }
 
-// trappedSignal returns the first pending signal with a trap, discarding
-// signals without one, for wait to return early.
+// trappedSignal returns the first pending signal with a trap, for wait to
+// return early.
 func (r *Runner) trappedSignal() (syscall.Signal, bool) {
 	if r.sigs == nil {
 		return 0, false
 	}
 	r.sigs.mu.Lock()
 	defer r.sigs.mu.Unlock()
-	for len(r.sigs.pending) > 0 {
-		sig := r.sigs.pending[0]
-		if t, ok := r.traps[signalName(sig)]; ok && t.cmd != "" {
+	if r.sigs.killed != 0 {
+		return r.sigs.killed, true
+	}
+	for _, sig := range r.sigs.pending {
+		// Like in bash, a trap for SIGCHLD doesn't end wait.
+		if t, ok := r.traps[signalName(sig)]; ok && t.cmd != "" && signalName(sig) != "CHLD" {
 			return sig, true
 		}
-		r.sigs.pending = r.sigs.pending[1:]
 	}
-	r.sigs.any.Store(false)
 	return 0, false
 }
 
@@ -284,6 +463,7 @@ func (r *Runner) waitTrapped(ctx context.Context, done chan struct{}, exit *exit
 		}
 		select {
 		case <-done:
+			r.awaitChildSignal()
 			return true
 		case <-ctx.Done():
 			exit.fatal(ctx.Err())
@@ -293,71 +473,203 @@ func (r *Runner) waitTrapped(ctx context.Context, done chan struct{}, exit *exit
 	}
 }
 
-// trapApplies reports whether an ERR or DEBUG trap applies at the current
-// call depth: functions only inherit it with set -E or set -T.
-func (r *Runner) trapApplies(name string, inherit int) (string, bool) {
-	t, ok := r.traps[name]
-	if !ok || t.cmd == "" || r.handlingTrap {
-		return "", false
+// awaitChildSignal gives the SIGCHLD of a program which just ended a moment to
+// arrive if there is a trap for it, so that this runs before what follows wait.
+func (r *Runner) awaitChildSignal() {
+	if t := r.traps["CHLD"]; t.cmd == "" {
+		return
 	}
-	return t.cmd, r.callDepth <= t.depth || r.opts[inherit]
+	timeout := time.NewTimer(10 * time.Millisecond)
+	defer timeout.Stop()
+	for {
+		r.sigs.mu.Lock()
+		arrived := slices.Contains(r.sigs.pending, syscall.SIGCHLD)
+		r.sigs.mu.Unlock()
+		if arrived {
+			return
+		}
+		select {
+		case <-r.sigs.wake:
+		case <-timeout.C: // it has already been handled, or there was no program
+			return
+		}
+	}
 }
 
-// debugTrap runs the DEBUG trap before a simple command, and records the
-// command for BASH_COMMAND.
-func (r *Runner) debugTrap(ctx context.Context, cm syntax.Command) (ran bool) {
+// trapApplies reports whether an ERR or DEBUG trap applies at the current
+// call depth: functions only inherit it with set -E or set -T.
+func (r *Runner) trapApplies(name string, inherit int) (trap, bool) {
+	t, ok := r.traps[name]
+	if !ok || t.cmd == "" || r.handlingTrap {
+		return trap{}, false
+	}
+	return t, r.callDepth <= t.depth || r.opts[inherit]
+}
+
+// debugTrap runs the DEBUG trap before a simple command, or before each step
+// of a loop and the like, and records the command for BASH_COMMAND. It
+// reports whether to run the command, which the trap may prevent.
+func (r *Runner) debugTrap(ctx context.Context, cm syntax.Command) bool {
 	if r.handlingTrap {
-		return false
+		return true
 	}
 	r.curCmd = cm
 	if len(r.traps) == 0 {
+		return true
+	}
+	if r.debugRan {
+		r.debugRan = false
+		return true
+	}
+	t, ok := r.trapApplies("DEBUG", optFuncTrace)
+	if !ok {
+		return true
+	}
+	code := r.runTrap(ctx, t, "DEBUG")
+	if r.stop(ctx) {
 		return false
 	}
-	if cmd, ok := r.trapApplies("DEBUG", optFuncTrace); ok {
-		r.runTrap(ctx, cmd, "DEBUG")
+	return code == 0 || !r.opts[optExtDebug]
+}
+
+// debugArithm is [Runner.debugTrap] for an expression of a C-style loop.
+func (r *Runner) debugArithm(ctx context.Context, expr syntax.ArithmExpr) bool {
+	if len(r.traps) == 0 {
+		return true
+	}
+	return r.debugTrap(ctx, &syntax.ArithmCmd{X: expr})
+}
+
+// debugPipeline runs the DEBUG trap for the simple commands of a pipeline
+// before any of them starts, like bash, where the subshells which run them
+// don't have the trap. It reports whether there is such a trap.
+func (r *Runner) debugPipeline(ctx context.Context, st *syntax.Stmt) bool {
+	if _, ok := r.trapApplies("DEBUG", optFuncTrace); !ok {
+		return false
+	}
+	if b, ok := st.Cmd.(*syntax.BinaryCmd); ok && (b.Op == syntax.Pipe || b.Op == syntax.PipeAll) {
+		r.debugPipeline(ctx, b.X)
+		r.debugPipeline(ctx, b.Y)
+	} else if simpleCmd(st.Cmd) {
+		r.debugTrap(ctx, st.Cmd)
+	}
+	return true
+}
+
+// simpleCmd reports whether a command has the DEBUG trap run before it, being
+// one without any others in it.
+func simpleCmd(cm syntax.Command) bool {
+	switch cm.(type) {
+	case *syntax.CallExpr, *syntax.TestClause, *syntax.ArithmCmd, *syntax.DeclClause, *syntax.LetClause:
 		return true
 	}
 	return false
 }
 
-// bashCommand returns the command being run, for BASH_COMMAND.
+// bashCommand returns the command being run, for BASH_COMMAND. Of a loop or
+// case, that is only the part before any other commands.
 func (r *Runner) bashCommand() string {
 	if r.curCmd == nil {
 		return ""
 	}
 	var sb strings.Builder
-	syntax.NewPrinter(syntax.SingleLine(true)).Print(&sb, r.curCmd)
+	printer := syntax.NewPrinter(syntax.SingleLine(true))
+	word := func(w *syntax.Word) {
+		sb.WriteByte(' ')
+		printer.Print(&sb, w)
+	}
+	switch cm := r.curCmd.(type) {
+	case *syntax.ForClause:
+		y, ok := cm.Loop.(*syntax.WordIter)
+		if !ok || y.Name == nil {
+			break
+		}
+		line := loopSource(y)
+		if cm.Select {
+			line = "select" + strings.TrimPrefix(line, "for")
+		}
+		return line
+	case *syntax.CaseClause:
+		sb.WriteString("case")
+		word(cm.Word)
+		sb.WriteString(" in")
+	case *syntax.ArithmCmd:
+		sb.WriteString("((" + arithmCmdSource(cm) + "))")
+	default:
+		printer.Print(&sb, r.curCmd)
+	}
 	return strings.TrimSpace(sb.String())
 }
 
-// runTrap runs a trap's command. Its status doesn't replace the shell's,
-// unless it ran exit.
-func (r *Runner) runTrap(ctx context.Context, callback, name string) {
-	if callback == "" || r.handlingTrap {
-		return // don't recurse, as that could lead to cycles
+// runTrap runs a trap's command, returning its status, which doesn't replace
+// the shell's unless it ran exit or return.
+func (r *Runner) runTrap(ctx context.Context, t trap, name string) (code uint8) {
+	if t.cmd == "" || r.handlingTrap && name != "EXIT" {
+		return 0 // don't recurse, as that could lead to cycles
 	}
-	file, err := newParser().Parse(strings.NewReader(callback), name+" trap")
-	if err != nil {
-		r.errf("trap: %v\n", err)
-		return
+	aliases := r.usesAliases(t.cmd)
+	if t.err != nil && !aliases {
+		r.errf("trap: %v\n", t.err)
+		return 0
 	}
+	wasHandling := r.handlingTrap
 	r.handlingTrap = true
-	defer func() { r.handlingTrap = false }()
-	oldExit, oldLastExit := r.exit, r.lastExit
-	r.lastExit = r.exit
-	r.exit.exiting, r.exit.returning = false, false
-	r.scriptStmts(ctx, file.Stmts)
-	if r.exit.exiting {
-		return // exit in a trap exits the shell, with its status
+	oldExit, oldLastExit, oldOffset := r.exit, r.lastExit, r.lineOffset
+	var statuses [8]int // usually enough to not allocate
+	oldPipeStatus := append(statuses[:0], r.pipeStatus...)
+	r.lineOffset = 0
+	switch name {
+	case "DEBUG":
+		// The command didn't run yet, so $? is still the previous one's status.
+		r.lineOffset = r.line - 1
+	case "ERR", "RETURN":
+		r.lineOffset = r.line - 1
+		fallthrough
+	default:
+		r.lastExit = r.exit
+	}
+	r.exit = exitStatus{}
+	if aliases {
+		lines := r.newParser().Lines(strings.NewReader(t.cmd), name+" trap")
+		r.scriptLines(ctx, lines, func(err error) { r.errf("trap: %v\n", err) })
+	} else {
+		r.scriptStmts(ctx, t.file.Stmts)
+	}
+	r.handlingTrap = wasHandling
+	r.lineOffset, r.pipeStatus = oldOffset, append(r.pipeStatus[:0], oldPipeStatus...)
+	code = r.exit.code
+	if r.exit.exiting || r.exit.returning && name != "RETURN" {
+		return code // exit in a trap exits the shell, with its status
 	}
 	r.exit, r.lastExit = oldExit, oldLastExit
+	return code
+}
+
+// returnTrap runs the RETURN trap as a function or sourced file is done.
+func (r *Runner) returnTrap(ctx context.Context) {
+	if t, ok := r.traps["RETURN"]; ok && (t.frame == r.frame || r.opts[optFuncTrace]) {
+		r.runTrap(ctx, t, "RETURN")
+	}
+}
+
+// runExitTrap runs the EXIT trap, unless it ran already, as the shell or a
+// subshell exits.
+func (r *Runner) runExitTrap(ctx context.Context) {
+	if r.ranExitTrap {
+		return
+	}
+	if t, ok := r.traps["EXIT"]; ok {
+		r.ranExitTrap = true
+		r.runTrap(ctx, t, "EXIT")
+	}
 }
 
 // trapBuiltin implements trap.
 func (r *Runner) trapBuiltin(args []string) exitStatus {
+	defer r.holdOutput()()
 	var exit exitStatus
 	fp := flagParser{remaining: args}
-	printMode := false
+	printMode, onlyCmd := false, false
 	for fp.more() {
 		switch flag := fp.flag(); flag {
 		case "-l":
@@ -366,20 +678,25 @@ func (r *Runner) trapBuiltin(args []string) exitStatus {
 				if (i+1)%5 == 0 {
 					sep = "\n"
 				}
-				r.outf("%2d) SIG%-8s%s", int(sig), signalName(sig), sep)
+				r.outf("%2d) SIG%s%s", int(sig), signalName(sig), sep)
 			}
 			r.out("\n")
 			return exit
 		case "-p":
 			printMode = true
+		case "-P":
+			printMode, onlyCmd = true, true
 		default:
-			r.errf("trap: %s: invalid option\n", flag)
-			r.errf("trap: usage: trap [-lp] [[arg] signal_spec ...]\n")
-			exit.code = 2
-			return exit
+			return r.badOption("trap", flag)
 		}
 	}
 	args = fp.args()
+	if onlyCmd && len(args) == 0 {
+		r.errf("trap: -P requires at least one signal name\n")
+		r.usage("trap")
+		exit.code = 2
+		return exit
+	}
 	if printMode || len(args) == 0 {
 		// Like bash, a subshell lists its parent's traps until it sets its
 		// own, so that $(trap -p) can save them.
@@ -395,7 +712,9 @@ func (r *Runner) trapBuiltin(args []string) exitStatus {
 				exit.code = 1
 				continue
 			}
-			if t, ok := traps[name]; ok {
+			if t, ok := traps[name]; ok && onlyCmd {
+				r.out(t.cmd + "\n")
+			} else if ok {
 				shown := name
 				if name != "EXIT" && !slices.Contains(pseudoTraps, name) {
 					shown = "SIG" + name
@@ -410,6 +729,11 @@ func (r *Runner) trapBuiltin(args []string) exitStatus {
 	if len(args) == 1 {
 		// A lone signal resets it.
 		specs, remove = args, true
+		if _, ok := trapName(cmd); !ok {
+			r.usage("trap")
+			exit.code = 2
+			return exit
+		}
 	} else if cmd == "-" {
 		remove = true
 	} else if _, err := strconv.Atoi(cmd); err == nil {
@@ -452,16 +776,31 @@ func trapNames(traps map[string]trap) []string {
 	return names
 }
 
+// singleQuoted quotes a word in single quotes, other than one by itself.
 func singleQuoted(s string) string {
+	if s == "'" {
+		return `\'`
+	}
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // subshellTraps returns the traps a subshell starts with: like bash, only
-// ignored signals stay ignored.
+// ignored signals stay ignored, and set -E and -T let it inherit ERR, and
+// DEBUG and RETURN.
 func (r *Runner) subshellTraps() map[string]trap {
 	var out map[string]trap
 	for name, t := range r.traps {
-		if t.cmd == "" && name != "EXIT" && !slices.Contains(pseudoTraps, name) {
+		keep := false
+		switch name {
+		case "EXIT":
+		case "ERR":
+			keep = r.opts[optErrTrace]
+		case "DEBUG", "RETURN":
+			keep = r.opts[optFuncTrace]
+		default:
+			keep = t.cmd == ""
+		}
+		if keep {
 			if out == nil {
 				out = map[string]trap{}
 			}
@@ -503,3 +842,6 @@ func (r *Runner) currentFile() string {
 	}
 	return r.filename
 }
+
+// signalIgnored reports whether the process ignores a signal due to a trap.
+func signalIgnored(sig syscall.Signal) bool { return signal.Ignored(sig) }

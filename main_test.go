@@ -21,7 +21,7 @@ import (
 // TestMain lets the tests run the test binary itself as bsh.
 func TestMain(m *testing.M) {
 	if os.Getenv("BSH_TEST_MAIN") == "1" {
-		os.Exit(run(os.Args))
+		main()
 	}
 	os.Exit(m.Run())
 }
@@ -38,7 +38,8 @@ type session struct {
 
 var ansiRe = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[()][0-9A-Za-z]|\x1b[=>]|\r`)
 
-func startSession(t *testing.T) *session {
+// startSession starts bsh with more environment variables, if any.
+func startSession(t *testing.T, env ...string) *session {
 	t.Helper()
 	dir := t.TempDir()
 	cmd := exec.Command(os.Args[0], "--norc")
@@ -50,6 +51,7 @@ func startSession(t *testing.T) *session {
 		"BSH_TERM_INTEGRATION=0",
 		"PROMPT_COMMAND=",
 	)
+	cmd.Env = append(cmd.Env, env...)
 	f, err := ptytest.Start(cmd, 30, 100)
 	if err != nil {
 		t.Fatal(err)

@@ -6,6 +6,7 @@ import (
 	"sync"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
+	"github.com/bn4t/bsh/internal/sh/syntax"
 )
 
 // varMap maps names to variables. Most scopes are those of functions with
@@ -95,12 +96,16 @@ func (m *varMap) all(yield func(string, *namedVariable) bool) {
 type symTable struct {
 	syms map[string]*symbol
 	gen  uint64 // symbols with another gen are outdated
+	// refs is set once a symbol refers to a variable via a nameref, whose
+	// name isn't that of the symbol, so that any change affects all symbols.
+	refs bool
 }
 
 // symbol caches which variable a name refers to.
 type symbol struct {
-	name string
-	gen  uint64 // of the [symTable] when vr was looked up
+	name  string
+	table *symTable
+	gen   uint64 // of the table when vr was looked up
 
 	// vr is never nil, but may not be in any scope: either [Runner.Env] has
 	// the variable, or none does, in which case it is not set.
@@ -121,7 +126,7 @@ func newSymTable() *symTable {
 func (t *symTable) symbol(name string) *symbol {
 	s := t.syms[name]
 	if s == nil {
-		s = &symbol{name: name}
+		s = &symbol{name: name, table: t}
 		t.syms[name] = s
 	}
 	return s
@@ -130,6 +135,7 @@ func (t *symTable) symbol(name string) *symbol {
 func (t *symTable) reset() {
 	if t != nil {
 		t.gen++
+		t.refs = false
 	}
 }
 
@@ -137,8 +143,8 @@ func (t *symTable) changed(name string) {
 	if t == nil {
 		return
 	}
-	if runtime.GOOS == "windows" { // several names may be the same variable
-		t.gen++
+	if t.refs || runtime.GOOS == "windows" { // several names may be the same variable
+		t.reset()
 		return
 	}
 	if s := t.syms[name]; s != nil {
@@ -165,10 +171,18 @@ func (r *Runner) enterScope() {
 func (r *Runner) leaveScope(outer *overlayEnviron) {
 	scope := r.writeEnv
 	r.writeEnv = outer
-	for _, vr := range scope.values.all {
-		if vr.sym != nil {
-			vr.sym.gen = 0
+	for name, vr := range scope.values.all {
+		if vr.sym == nil {
+			continue
 		}
+		if vr.sym.table == r.syms {
+			vr.sym.gen = 0
+		} else {
+			r.syms.changed(name) // a subshell used the variable as well
+		}
+	}
+	if r.syms != nil && r.syms.refs {
+		r.syms.reset()
 	}
 	if scope.shares || scope.shared || scope.kind != scopeFunc || len(r.freeScopes) >= maxFree {
 		return
@@ -219,13 +233,32 @@ func (r *Runner) sym(s *symbol) *namedVariable {
 
 func (r *Runner) findSym(s *symbol) *namedVariable {
 	vr, env := r.writeEnv.find(s.name)
-	if vr != nil {
+	if vr != nil && vr.Kind == expand.NameRef {
+		if target := r.refTarget(vr); target != nil {
+			vr, r.syms.refs = target, true
+		}
+	} else if vr != nil {
 		vr.sym = s
 	} else {
 		vr = r.envSym(s, env)
 	}
 	s.vr, s.scope, s.gen = vr, nil, r.syms.gen
 	return vr
+}
+
+// refTarget returns the variable which a nameref refers to, or nil if there is
+// none, or if using it takes more than that.
+func (r *Runner) refTarget(vr *namedVariable) *namedVariable {
+	for range 10 {
+		name := vr.Str
+		if !syntax.ValidName(name) || !plainName(name) && (dynamicVar(name) || name == "LINENO") {
+			return nil
+		}
+		if vr, _ = r.writeEnv.find(name); vr == nil || vr.Kind != expand.NameRef {
+			return vr
+		}
+	}
+	return nil // most likely a cycle
 }
 
 // envSym returns the variable of the environment which the shell was started
@@ -250,16 +283,44 @@ func (r *Runner) modifiableSym(s *symbol) *namedVariable {
 			return nil
 		}
 		scope, found := r.writeEnv.modifiable(s.name)
+		if found != nil && found.Kind == expand.NameRef {
+			target := r.refTarget(found)
+			if target == nil {
+				return nil
+			}
+			scope, found = r.writeEnv.modifiable(target.Name)
+			r.syms.refs = true
+		} else if found != nil {
+			found.sym = s
+		}
 		if found == nil {
 			return nil
 		}
-		found.sym = s
 		s.vr, s.scope, s.gen = found, scope, r.syms.gen
 		return found
 	}
 	if vr.ReadOnly || vr.Integer || vr.Lower || vr.Upper || r.opts[optAllExport] {
 		return nil
 	}
+	return vr
+}
+
+// modifiableNum is like [Runner.modifiableStr] for assigning a number, which
+// includes variables with the integer attribute.
+func (r *Runner) modifiableNum(s *symbol) *namedVariable {
+	if vr := s.vr; s.gen == r.syms.gen && s.scope != nil && vr.Integer && vr.Kind == expand.String &&
+		!vr.ReadOnly && !r.opts[optAllExport] {
+		return vr
+	}
+	if vr := r.modifiableStr(s); vr != nil {
+		return vr
+	}
+	scope, vr := r.writeEnv.settable(s.name)
+	if vr == nil || !vr.Integer || vr.Kind != expand.String || r.opts[optAllExport] {
+		return nil
+	}
+	vr.sym = s
+	s.vr, s.scope, s.gen = vr, scope, r.syms.gen
 	return vr
 }
 

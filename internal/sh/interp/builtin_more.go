@@ -4,86 +4,12 @@
 package interp
 
 import (
-	"bytes"
-	"context"
 	"fmt"
-	"reflect"
 	"strconv"
 	"strings"
 
 	"github.com/bn4t/bsh/internal/sh/syntax"
 )
-
-// waitNext implements wait -n, which waits for the next of the given jobs
-// (or of all jobs) to finish, and wait -p, which also stores which one did.
-func (r *Runner) waitNext(ctx context.Context, specs []string, next bool, pidVar string) exitStatus {
-	var jobs []*bgProc
-	if len(specs) == 0 {
-		for i := range r.bgProcs {
-			if bg := &r.bgProcs[i]; !bg.hidden && !bg.procSubst {
-				jobs = append(jobs, bg)
-			}
-		}
-	} else {
-		for _, spec := range specs {
-			var bg *bgProc
-			if strings.HasPrefix(spec, "%") {
-				bg, _ = r.findJob(spec)
-			} else {
-				bg, _ = r.lookupBgProc(spec)
-			}
-			if bg != nil && !bg.hidden {
-				jobs = append(jobs, bg)
-			}
-		}
-	}
-	if !next && len(jobs) > 1 {
-		// wait -p without -n waits for all of them; the last one is stored.
-		for _, bg := range jobs[:len(jobs)-1] {
-			var exit exitStatus
-			if !waitDone(ctx, bg.done, &exit) {
-				return exit
-			}
-			bg.hidden = true
-		}
-		jobs = jobs[len(jobs)-1:]
-	}
-	if len(jobs) == 0 {
-		return exitStatus{code: 127}
-	}
-	cases := []reflect.SelectCase{{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(ctx.Done())}}
-	var wake chan struct{}
-	if r.sigs != nil {
-		wake = r.sigs.wake
-	}
-	cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(wake)})
-	for _, bg := range jobs {
-		cases = append(cases, reflect.SelectCase{Dir: reflect.SelectRecv, Chan: reflect.ValueOf(bg.done)})
-	}
-	var chosen int
-	for {
-		if sig, ok := r.trappedSignal(); ok {
-			return exitStatus{code: uint8(128 + int(sig))}
-		}
-		if chosen, _, _ = reflect.Select(cases); chosen != 1 {
-			break
-		}
-	}
-	if sig, ok := r.trappedSignal(); ok {
-		return exitStatus{code: uint8(128 + int(sig))} // the signal came first
-	}
-	if chosen == 0 {
-		var exit exitStatus
-		exit.fatal(ctx.Err())
-		return exit
-	}
-	bg := jobs[chosen-2]
-	bg.hidden = true
-	if pidVar != "" {
-		r.setVarString(pidVar, r.bgProcID(bg))
-	}
-	return *bg.exit
-}
 
 // callerBuiltin implements caller, which reports where the current function
 // was called from: "line file", or "line function file" for caller N.
@@ -93,6 +19,7 @@ func (r *Runner) callerBuiltin(args []string) exitStatus {
 		var err error
 		if n, err = strconv.Atoi(args[0]); err != nil || n < 0 {
 			r.errf("caller: %s: invalid number\n", args[0])
+			r.usage("caller")
 			return exitStatus{code: 2}
 		}
 		withFunc = true
@@ -126,8 +53,10 @@ func (r *Runner) callerBuiltin(args []string) exitStatus {
 // own way. It reports the alias, keyword, function, builtin and file a name
 // is, in the order the shell looks for them: all of them with -a, else the
 // first. -f skips functions, -p prints only paths, and -P searches $PATH even
-// for names that are something else.
-func (r *Runner) typeBuiltin(name string, args []string) exitStatus {
+// for names that are something else. With stdPath, for command -p, it searches
+// the standard directories instead.
+func (r *Runner) typeBuiltin(name string, args []string, stdPath bool) exitStatus {
+	defer r.holdOutput()()
 	var all, noFuncs bool
 	mode := "" // "-t", "-p", "-P", or "-v" and "-V" for command
 	if name == "command" {
@@ -144,7 +73,7 @@ func (r *Runner) typeBuiltin(name string, args []string) exitStatus {
 				mode = flag
 			default:
 				r.errf("type: %s: invalid option\n", flag)
-				r.errf("type: usage: type [-afptP] name [name ...]\n")
+				r.usage("type")
 				return exitStatus{code: 2}
 			}
 		}
@@ -159,7 +88,7 @@ func (r *Runner) typeBuiltin(name string, args []string) exitStatus {
 			if als, ok := r.alias[arg]; ok && r.opts[optExpandAliases] {
 				desc := fmt.Sprintf("%s is aliased to `%s'", arg, als)
 				if mode == "-v" {
-					desc = fmt.Sprintf("alias %s=%s", arg, singleQuoted(als.String()))
+					desc = fmt.Sprintf("alias %s=%s", arg, singleQuoted(als))
 				}
 				matches = append(matches, [2]string{"alias", desc})
 			}
@@ -167,9 +96,8 @@ func (r *Runner) typeBuiltin(name string, args []string) exitStatus {
 				matches = append(matches, [2]string{"keyword", arg + " is a shell keyword"})
 			}
 			if body := r.Funcs[arg]; body != nil && !noFuncs {
-				var buf bytes.Buffer
-				syntax.NewPrinter().Print(&buf, body)
-				matches = append(matches, [2]string{"function", fmt.Sprintf("%s is a function\n%s ()\n%s", arg, arg, buf.String())})
+				desc := r.appendFunc([]byte(arg+" is a function\n"), arg, body)
+				matches = append(matches, [2]string{"function", string(desc[:len(desc)-1])})
 			}
 			if r.isBuiltin(arg) {
 				matches = append(matches, [2]string{"builtin", arg + " is a shell builtin"})
@@ -182,11 +110,27 @@ func (r *Runner) typeBuiltin(name string, args []string) exitStatus {
 			matches = nil
 		}
 		var paths []string
-		if all || len(matches) == 0 {
+		hashed := false
+		switch {
+		case all:
 			paths = lookPathAll(r.Dir, r.writeEnv, arg)
+		case len(matches) > 0:
+		case stdPath:
+			if path, exec := lookupProgram(r.Dir, r.writeEnv, standardPath, arg); exec {
+				paths = []string{path}
+			}
+		default:
+			var path string
+			if path, hashed = r.typePath(arg); path != "" {
+				paths = []string{path}
+			}
 		}
 		for _, path := range paths {
-			matches = append(matches, [2]string{"file", arg + " is " + path})
+			desc := arg + " is " + path
+			if hashed && (mode == "" || mode == "-V") {
+				desc = arg + " is hashed (" + path + ")"
+			}
+			matches = append(matches, [2]string{"file", desc})
 		}
 		if len(matches) == 0 {
 			exit.code = 1

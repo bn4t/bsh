@@ -4,7 +4,6 @@
 package interp
 
 import (
-	cryptorand "crypto/rand"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -21,7 +20,9 @@ import (
 
 	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/internal"
+	"github.com/bn4t/bsh/internal/sh/internal/arithm"
 	"github.com/bn4t/bsh/internal/sh/syntax"
+	"github.com/bn4t/bsh/internal/term"
 )
 
 // overlayEnviron is our main implementation of [expand.WriteEnviron].
@@ -44,8 +45,10 @@ type overlayEnviron struct {
 	syms *symTable
 
 	// shared is set when values is shared with the scope of a parent shell,
-	// so that it is copied before it is first modified; see [overlayEnviron.share].
-	shared bool
+	// in which case changes holds the variables which were added or modified
+	// since, being copies of theirs; see [overlayEnviron.share].
+	shared  bool
+	changes varMap
 
 	// sharedParent is set when parent is a scope of a parent shell, so that
 	// it is copied before it or any scope beyond it is modified; see
@@ -53,6 +56,10 @@ type overlayEnviron struct {
 	sharedParent bool
 
 	kind scopeKind
+
+	// ofFunc is set for a temporary scope which holds what was given before
+	// the call of a function, rather than before a builtin such as eval.
+	ofFunc bool
 
 	// epoch identifies the arrays which only this scope refers to, being
 	// those with the same [namedVariable.epoch], or none if zero;
@@ -147,12 +154,25 @@ func (vr *namedVariable) setStr(s string) {
 	}
 }
 
-// cloneValues copies the variables of a scope, which won't own their arrays.
+// cloneValues copies the variables of the scope, not owning their arrays.
+func (o *overlayEnviron) cloneValues() varMap {
+	m := cloneValues(o.values)
+	for name, vr := range o.changes.all {
+		m.put(name, &namedVariable{Name: vr.Name, Variable: vr.load()})
+	}
+	return m
+}
+
 func cloneValues(values varMap) varMap {
 	if values.len() == 0 {
 		return varMap{}
 	}
 	var m varMap
+	if n := values.len(); n < maxVarList {
+		m.list = make([]varEntry, 0, n+1)
+	} else {
+		m.m = make(map[string]*namedVariable, n+1)
+	}
 	vars := make([]namedVariable, 0, values.len()) // a single allocation
 	for name, vr := range values.all {
 		vars = append(vars, namedVariable{Name: vr.Name, Variable: vr.load()})
@@ -171,6 +191,14 @@ func (o *overlayEnviron) disown() {
 	}
 }
 
+// adopt records that only vr, a variable of this scope, refers to its array.
+func (o *overlayEnviron) adopt(vr *namedVariable) {
+	if o.epoch == 0 {
+		o.epoch = lastEpoch.Add(1)
+	}
+	vr.epoch = o.epoch
+}
+
 // own ensures that only vr, a variable of this scope, refers to its array.
 func (o *overlayEnviron) own(vr *namedVariable) {
 	if o.epoch == 0 {
@@ -187,15 +215,33 @@ func (o *overlayEnviron) own(vr *namedVariable) {
 // with its scope, or nil when it doesn't exist or when assigning to it takes
 // more than storing the value, as is the case with some attributes.
 func (o *overlayEnviron) modifiable(name string) (*overlayEnviron, *namedVariable) {
+	if scope, vr := o.settable(name); vr != nil && !vr.Integer && !vr.Lower && !vr.Upper {
+		return scope, vr
+	}
+	return nil, nil
+}
+
+// settable is like [overlayEnviron.modifiable], but includes variables with
+// attributes which change what is assigned; see [Runner.convertAttrs].
+func (o *overlayEnviron) settable(name string) (*overlayEnviron, *namedVariable) {
+	if name == "OPTIND" {
+		return nil, nil // see [Runner.setVarIn]
+	}
+	return o.owned(name)
+}
+
+// owned is like [overlayEnviron.settable], but for the shell itself.
+func (o *overlayEnviron) owned(name string) (*overlayEnviron, *namedVariable) {
 	scope := o.owner(name)
 	normalized := o.normalize(name)
-	vr := scope.values.get(normalized)
-	if vr == nil || vr.ReadOnly || vr.Integer || vr.Lower || vr.Upper {
+	vr := scope.value(normalized)
+	if vr == nil || vr.ReadOnly {
 		return nil, nil
 	}
-	if scope.shared {
-		scope.unshare()
-		vr = scope.values.get(normalized)
+	if scope.shared && scope.changes.get(normalized) == nil {
+		vr = &namedVariable{Name: vr.Name, Variable: vr.load()}
+		scope.put(normalized, vr)
+		scope.syms.changed(name)
 	}
 	vr.settle()
 	return scope, vr
@@ -210,18 +256,23 @@ func (o *overlayEnviron) normalize(name string) string {
 
 // clone copies a chain of scopes for a background subshell, which runs
 // alongside the parent shell, including the variables in [Runner.Env] into
-// the root scope. Other subshells use [overlayEnviron.share] instead.
+// the root scope unless these can't change. Other subshells use
+// [overlayEnviron.share] instead.
 func (o *overlayEnviron) clone() *overlayEnviron {
 	o.epoch = 0
-	c := &overlayEnviron{kind: o.kind, values: cloneValues(o.values)}
+	c := &overlayEnviron{kind: o.kind, ofFunc: o.ofFunc, values: o.cloneValues()}
 	switch parent := o.parent.(type) {
 	case *overlayEnviron:
 		c.parent = parent.clone()
 	case nil:
 	default:
+		if expand.Frozen(parent) {
+			c.parent = parent
+			break
+		}
 		for name, vr := range parent.Each {
 			normalized := o.normalize(name)
-			if o.values.get(normalized) == nil {
+			if c.values.get(normalized) == nil {
 				c.values.put(normalized, &namedVariable{Name: name, Variable: vr})
 			}
 		}
@@ -232,6 +283,9 @@ func (o *overlayEnviron) clone() *overlayEnviron {
 // share returns a copy of this scope which shares its values and its parent
 // scopes, so that a subshell copies each of them only when modifying it.
 func (o *overlayEnviron) share() *overlayEnviron {
+	if o.changes.len() > 0 {
+		o.unshare()
+	}
 	o.disown()
 	return &overlayEnviron{
 		parent:       o.parent,
@@ -239,6 +293,7 @@ func (o *overlayEnviron) share() *overlayEnviron {
 		shared:       true,
 		sharedParent: true,
 		kind:         o.kind,
+		ofFunc:       o.ofFunc,
 	}
 }
 
@@ -254,12 +309,32 @@ func (o *overlayEnviron) up() *overlayEnviron {
 	return p
 }
 
-// unshare copies values if they are shared with a parent shell.
+// unshare copies all values if they are shared with a parent shell.
 func (o *overlayEnviron) unshare() {
 	if o.shared {
-		o.values = cloneValues(o.values)
-		o.shared = false
+		o.values = o.cloneValues()
+		o.shared, o.changes = false, varMap{}
 		o.syms.reset()
+	}
+}
+
+// value returns the variable held by this scope, or nil. It may only be
+// modified if it isn't shared with a parent shell.
+func (o *overlayEnviron) value(normalized string) *namedVariable {
+	if o.shared {
+		if vr := o.changes.get(normalized); vr != nil {
+			return vr
+		}
+	}
+	return o.values.get(normalized)
+}
+
+// put adds or replaces a variable of this scope.
+func (o *overlayEnviron) put(normalized string, vr *namedVariable) {
+	if o.shared {
+		o.changes.put(normalized, vr)
+	} else {
+		o.values.put(normalized, vr)
 	}
 }
 
@@ -279,7 +354,7 @@ func (o *overlayEnviron) Get(name string) expand.Variable {
 func (o *overlayEnviron) find(name string) (*namedVariable, expand.Environ) {
 	normalized := o.normalize(name)
 	for {
-		if vr := o.values.get(normalized); vr != nil {
+		if vr := o.value(normalized); vr != nil {
 			return vr, nil
 		}
 		parent, ok := o.parent.(*overlayEnviron)
@@ -296,7 +371,7 @@ func (o *overlayEnviron) held(name string) (expand.Variable, bool) {
 	if o == nil {
 		return expand.Variable{}, false
 	}
-	if vr := o.values.get(o.normalize(name)); vr != nil {
+	if vr := o.value(o.normalize(name)); vr != nil {
 		return vr.load(), true
 	}
 	return expand.Variable{}, false
@@ -307,7 +382,7 @@ func (o *overlayEnviron) held(name string) (expand.Variable, bool) {
 func (o *overlayEnviron) owner(name string) *overlayEnviron {
 	normalized := o.normalize(name)
 	for {
-		if o.kind == scopeGlobal || o.values.get(normalized) != nil {
+		if o.kind == scopeGlobal || o.value(normalized) != nil {
 			return o
 		}
 		o = o.up()
@@ -347,7 +422,15 @@ func (o *overlayEnviron) Set(name string, vr expand.Variable) error {
 // whereas `x=1 eval 'local x=2'` only modifies the temporary x.
 func (o *overlayEnviron) setLocal(name string, vr expand.Variable) error {
 	vr.Local = true
-	return o.localScope(name).set(name, vr)
+	scope := o.localScope(name)
+	if scope.value(o.normalize(name)) == nil && scope.kind == scopeFunc {
+		if outer := scope.Get(name); outer.ReadOnly && outer.Local {
+			// Like Bash, only a read-only global variable can't be hidden.
+			scope.put(o.normalize(name), &namedVariable{Name: name})
+			scope.syms.changed(name)
+		}
+	}
+	return scope.set(name, vr)
 }
 
 // localScope returns the innermost temporary scope holding name, or else
@@ -355,7 +438,7 @@ func (o *overlayEnviron) setLocal(name string, vr expand.Variable) error {
 func (o *overlayEnviron) localScope(name string) *overlayEnviron {
 	normalized := o.normalize(name)
 	for o.kind == scopeTemp {
-		if o.values.get(normalized) != nil {
+		if o.value(normalized) != nil {
 			break
 		}
 		o = o.up()
@@ -373,7 +456,7 @@ func (o *overlayEnviron) setGlobal(name string, vr expand.Variable) error {
 // outer variable of the same name.
 func (o *overlayEnviron) set(name string, vr expand.Variable) error {
 	normalized := o.normalize(name)
-	held := o.values.get(normalized)
+	held := o.value(normalized)
 	var prev expand.Variable
 	if held != nil {
 		prev = held.load()
@@ -391,12 +474,14 @@ func (o *overlayEnviron) set(name string, vr expand.Variable) error {
 		return fmt.Errorf("%s: %w", name, errReadOnly)
 	}
 	vr.Local = prev.Local || vr.Local
-	if held != nil && !o.shared {
+	if held != nil && (!o.shared || o.changes.get(normalized) != nil) {
+		if held.Kind == expand.NameRef || vr.Kind == expand.NameRef {
+			o.syms.reset()
+		}
 		*held = namedVariable{Name: name, Variable: vr, sym: held.sym}
 		return nil
 	}
-	o.unshare()
-	o.values.put(normalized, &namedVariable{Name: name, Variable: vr})
+	o.put(normalized, &namedVariable{Name: name, Variable: vr})
 	o.syms.changed(name)
 	return nil
 }
@@ -424,7 +509,7 @@ func (o *overlayEnviron) unset(name string) error {
 func (o *overlayEnviron) localInFunc(name string) bool {
 	normalized := o.normalize(name)
 	for {
-		if vr := o.values.get(normalized); vr != nil {
+		if vr := o.value(normalized); vr != nil {
 			return vr.Local
 		}
 		if o.kind != scopeTemp {
@@ -434,12 +519,35 @@ func (o *overlayEnviron) localInFunc(name string) bool {
 	}
 }
 
+// fromPrefix reports whether the variable which name refers to was given before
+// a command, as in "x=1 f", including once f declared it as a local variable.
+func (o *overlayEnviron) fromPrefix(name string) bool {
+	normalized := o.normalize(name)
+	for o.value(normalized) == nil {
+		parent, ok := o.parent.(*overlayEnviron)
+		if !ok {
+			return false
+		}
+		o = parent
+	}
+	if o.kind == scopeFunc {
+		o = o.parent.(*overlayEnviron)
+		return o.ofFunc && o.value(normalized) != nil
+	}
+	return o.kind == scopeTemp
+}
+
 func (o *overlayEnviron) Each(f func(name string, vr expand.Variable) bool) {
 	if o.parent != nil {
 		o.parent.Each(f)
 	}
-	for _, vr := range o.values.all {
-		if !f(vr.Name, vr.load()) {
+	for name := range o.values.all {
+		if vr := o.value(name); !f(vr.Name, vr.load()) {
+			return
+		}
+	}
+	for name, vr := range o.changes.all {
+		if o.values.get(name) == nil && !f(vr.Name, vr.load()) {
 			return
 		}
 	}
@@ -453,6 +561,9 @@ func execEnv(env expand.Environ) []string {
 	list := make([]string, 0, 64)
 	index := make(map[string]int, 64)
 	for name, vr := range env.Each {
+		if name == "_" || isFuncVar(name) {
+			continue // see programEnv
+		}
 		i, seen := index[name]
 		switch {
 		case vr.IsSet() && vr.Exported && vr.Kind == expand.String:
@@ -479,15 +590,30 @@ func (r *Runner) lookupVar(name string) expand.Variable {
 		return expand.Variable{}
 	}
 	if plainName(name) {
-		return r.writeEnv.Get(name)
+		vr := r.writeEnv.Get(name)
+		if vr.Kind == expand.Unknown && strings.HasSuffix(name, "]") {
+			return r.elemVar(name)
+		}
+		return vr
 	}
 	return r.lookupSpecialVar(name)
+}
+
+// elemVar returns an array element like a[1], which a nameref may refer to,
+// as a variable of its own.
+func (r *Runner) elemVar(name string) expand.Variable {
+	if base, sub, ok := cutElemSubscript(name); ok {
+		if str, set := r.lookupElem(base, sub); set {
+			return expand.Variable{Set: true, Kind: expand.String, Str: str}
+		}
+	}
+	return expand.Variable{}
 }
 
 // plainName reports whether a variable's name is not one of those which the
 // shell gives a meaning to, judging by its first letter alone.
 func plainName(name string) bool {
-	return name != "" && (name[0] >= 'a' && name[0] <= 'z' || name[0] == '_')
+	return name != "" && (name[0] >= 'a' && name[0] <= 'z' || name[0] == '_' && len(name) > 1)
 }
 
 // lookupSpecialVar implements [Runner.lookupVar] for names which may be of
@@ -506,13 +632,13 @@ func (r *Runner) lookupSpecialVar(name string) expand.Variable {
 			vr.List = r.Params
 		}
 	case "!":
-		if n := len(r.bgProcs); n > 0 {
-			vr.Kind, vr.Str = expand.String, r.bgProcID(&r.bgProcs[n-1])
-		} else if r.parentBgID != "" {
-			vr.Kind, vr.Str = expand.String, r.parentBgID
+		if id := r.lastBgID(); id != "" {
+			vr.Kind, vr.Str = expand.String, id
 		}
 	case "?":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(int(r.lastExit.code))
+	case "_":
+		vr.Kind, vr.Str = expand.String, r.LastArg()
 	case "-":
 		// Note that we don't support some of Bash's flags, such as h or B.
 		vr.Kind, vr.Str = expand.String, r.posixOptFlags()
@@ -524,6 +650,11 @@ func (r *Runner) lookupSpecialVar(name string) expand.Variable {
 		vr.Kind, vr.Str = expand.String, r.bashCommand()
 	case "BASH_SUBSHELL":
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(r.subshellLevel)
+	case "LINENO":
+		if r.line == 0 {
+			break // such as for a command given to [Runner.Run]
+		}
+		vr.Kind, vr.Str = expand.String, strconv.Itoa(int(r.line))
 	case "BASH_LINENO":
 		if len(r.funcLines) > 0 || r.mainFile != "" {
 			vr.Kind = expand.Indexed
@@ -545,7 +676,7 @@ func (r *Runner) lookupSpecialVar(name string) expand.Variable {
 			}
 		}
 	case "BASHPID":
-		vr.Kind, vr.Str = expand.String, strconv.Itoa(os.Getpid())
+		vr.Kind, vr.Str = expand.String, strconv.Itoa(r.shellPid())
 	case "PIPESTATUS":
 		vr.Kind = expand.Indexed
 		for _, code := range r.pipeStatus {
@@ -585,11 +716,10 @@ func (r *Runner) lookupSpecialVar(name string) expand.Variable {
 			n = mathrand.IntN(randomMax)
 		}
 		vr.Kind, vr.Str = expand.String, strconv.Itoa(n)
-	case "SRANDOM": // pseudo-random generator from the system
-		var p [4]byte
-		cryptorand.Read(p[:])
-		n := binary.NativeEndian.Uint32(p[:])
-		vr.Kind, vr.Str = expand.String, strconv.FormatUint(uint64(n), 10)
+	case "SRANDOM":
+		// The global generator is ChaCha8, seeded by the system. crypto/rand
+		// would do as well, but loading it slows down every start of the shell.
+		vr.Kind, vr.Str = expand.String, strconv.FormatUint(uint64(mathrand.Uint32()), 10)
 	case "DIRSTACK":
 		// Like dirs, the top of the stack comes first.
 		vr.Kind, vr.List = expand.Indexed, slices.Clone(r.dirStack)
@@ -617,6 +747,9 @@ func (r *Runner) lookupSpecialVar(name string) expand.Variable {
 	if vr := r.writeEnv.Get(name); vr.Declared() {
 		return vr
 	}
+	if strings.HasSuffix(name, "]") {
+		return r.elemVar(name)
+	}
 	return shellInfoVar(name)
 }
 
@@ -626,6 +759,25 @@ var shellStart = time.Now()
 // BashVersion is the version of bash which bsh aims to be compatible with,
 // reported in BASH_VERSION so that scripts checking for bash features work.
 var BashVersion = [...]string{"5", "2", "0", "1", "release"}
+
+// PromptInfo returns what a prompt shows about the shell, for ${x@P}.
+func (r *Runner) PromptInfo() expand.PromptInfo {
+	if !r.didReset {
+		r.Reset()
+	}
+	version := BashVersion[0] + "." + BashVersion[1]
+	return expand.PromptInfo{
+		Dir:     r.envGet("PWD"),
+		Home:    r.envGet("HOME"),
+		DirTrim: r.envGet("PROMPT_DIRTRIM"),
+		Shell:   "bsh",
+		Version: version,
+		Release: version + "." + BashVersion[2],
+		Jobs:    len(r.jobList()),
+		Command: 1,
+		Visible: term.Visible,
+	}
+}
 
 // shellInfoVar returns the variables bash sets to describe itself and the
 // system, unless they were assigned.
@@ -691,18 +843,40 @@ func (r *Runner) invalidIdent(builtin, arg string) uint8 {
 	return 1
 }
 
+func (r *Runner) invalidIdentErr(arg string) error {
+	return r.failVar("`%s': not a valid identifier", arg)
+}
+
 // delVar unsets a variable, reporting any error like [Runner.varErr].
 // A nameref unsets the variable it refers to.
 func (r *Runner) delVar(name string) error {
 	name, _ = r.resolveName(name)
-	return r.varErr(r.writeEnv.unset(name))
+	if base, sub, ok := cutElemSubscript(name); ok {
+		return r.unsetElem(base, sub)
+	}
+	return r.unsetVar(name)
+}
+
+// unsetVar is like [Runner.delVar] for a nameref itself.
+func (r *Runner) unsetVar(name string) error {
+	if name == "FUNCNEST" {
+		r.funcNest = 0
+	}
+	err := r.writeEnv.unset(name)
+	if name == "OPTIND" {
+		r.resetGetopts()
+	}
+	if errors.Is(err, errReadOnly) {
+		return r.failVar("unset: %s: cannot unset: %w", name, errReadOnly)
+	}
+	return r.varErr(err)
 }
 
 // resolveName follows any namerefs, returning the name of the variable
 // which name ultimately refers to. The variable is returned too.
 func (r *Runner) resolveName(name string) (string, expand.Variable) {
 	vr := r.lookupVar(name)
-	if n, v := vr.Resolve(r.writeEnv); n != "" {
+	if n, v := vr.Resolve(expandEnv{r}); n != "" {
 		return n, v
 	}
 	return name, vr
@@ -719,29 +893,43 @@ func (r *Runner) setVarString(name, value string) error {
 		// Like an assignment, this sets the target of a nameref without one.
 		return r.setNameRef(name, vr, value, true)
 	}
-	if n, v := vr.Resolve(r.writeEnv); n != "" {
+	if n, v := vr.Resolve(expandEnv{r}); n != "" {
 		name, vr = n, v
+		if base, sub, ok := cutElemSubscript(name); ok {
+			return r.setElemString(base, sub, value)
+		}
 	}
-	return r.setVar(name, expand.Variable{Set: true, Exported: vr.Exported, Kind: expand.String, Str: value})
+	return r.setVar(name, withString(vr, value))
+}
+
+// withString returns a variable with a string assigned to it, which is the
+// first element of an array.
+func withString(vr expand.Variable, value string) expand.Variable {
+	switch vr.Kind {
+	case expand.Indexed:
+		vr.List, vr.Indexes = indexedElems(vr)
+		vr.List, vr.Indexes = internal.SetIndexedElem(vr.List, vr.Indexes, 0, value)
+	case expand.Associative:
+		vr.Map = maps.Clone(vr.Map)
+		if vr.Map == nil {
+			vr.Map = make(map[string]string)
+		}
+		vr.Map["0"] = value
+	default:
+		vr.Kind, vr.Str = expand.String, value
+	}
+	vr.Set = true
+	return vr
 }
 
 // setElemString sets an array element named like a[3] or h[key], as printf
 // -v and read do, as if assigned with name[sub]='value'.
 func (r *Runner) setElemString(name, sub, value string) error {
-	quoted := func(s string) *syntax.Word {
-		return &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Value: s}}}
+	as, err := r.elemAssign(name, sub, &syntax.Assign{Value: expandedWord(value)}, false)
+	if err != nil {
+		return err
 	}
-	as := &syntax.Assign{Name: &syntax.Lit{Value: name}, Value: quoted(value)}
 	prev := r.lookupVar(name)
-	if _, vr := r.resolveName(name); vr.Kind == expand.Associative && sub != "" {
-		as.Index = quoted(sub)
-	} else {
-		expr, err := newParser().Arithmetic(strings.NewReader(sub))
-		if err != nil || expr == nil {
-			return r.failVar("%s[%s]: bad array subscript", name, sub)
-		}
-		as.Index = expr
-	}
 	if done, err := r.assignInPlace(name, prev, as); done {
 		return err
 	}
@@ -752,17 +940,47 @@ func (r *Runner) setElemString(name, sub, value string) error {
 	return r.setVar(name, vr)
 }
 
+// elemAssign returns an assignment to name[sub] of what as assigns. assoc is
+// set if that makes the variable an associative array.
+func (r *Runner) elemAssign(name, sub string, as *syntax.Assign, assoc bool) (*syntax.Assign, error) {
+	elem := *as
+	elem.Name = &syntax.Lit{Value: name}
+	if _, vr := r.resolveName(name); (assoc || vr.Kind == expand.Associative) && sub != "" {
+		elem.Index = expandedWord(r.fieldKey(sub))
+		return &elem, nil
+	}
+	expr, err := newParser().Arithmetic(strings.NewReader(sub))
+	if err != nil || expr == nil || sub == "@" || sub == "*" {
+		return nil, r.failVar("%s[%s]: bad array subscript", name, sub)
+	}
+	elem.Index = expr
+	return &elem, nil
+}
+
+// fieldKey returns the key which the subscript of an associative array stands
+// for when given to a builtin, like in unset 'm[$key]'. Like in bash, quotes
+// and expansions work as in a script.
+func (r *Runner) fieldKey(sub string) string {
+	if !strings.ContainsAny(sub, "$`\"'\\") || r.shopt("assoc_expand_once") {
+		return sub
+	}
+	key, err := expand.SubscriptKey(r.ecfg, sub)
+	if err != nil {
+		r.expandErr(err)
+		return sub
+	}
+	return key
+}
+
 // lookupElem returns an array element named like a[3] or h[key], and
 // whether it is set, as test -v and {a[1]}>&- look it up. a[@] and a[*]
-// are set when the array has any elements; their value is the first.
+// are set when the array has any elements; their value is the first. Like in
+// Bash, they are keys of an associative array like any other.
 func (r *Runner) lookupElem(name, sub string) (string, bool) {
 	_, vr := r.resolveName(name)
 	switch vr.Kind {
 	case expand.Associative:
-		if sub == "@" || sub == "*" {
-			return "", len(vr.Map) > 0
-		}
-		v, ok := vr.Map[sub]
+		v, ok := vr.Map[r.fieldKey(sub)]
 		return v, ok
 	case expand.Unknown, expand.Indexed, expand.String:
 		list, indexes := indexedElems(vr)
@@ -815,14 +1033,15 @@ func (r *Runner) checkNameRefTarget(decl, name, target string, allowSelf bool) e
 		return r.failVar("%s%s: nameref variable self references not allowed", prefix, name)
 	case syntax.ValidName(target):
 		return nil
-	case decl != "":
+	case strings.HasSuffix(target, "]"):
+		if _, _, ok := cutElemSubscript(target); ok {
+			return nil
+		}
+	}
+	if decl != "" {
 		return r.failVar("%s`%s': invalid variable name for name reference", prefix, target)
 	}
-	if _, _, elem := cutElemSubscript(target); elem {
-		// TODO: support namerefs to array elements like a[1], as Bash does.
-		return r.failVar("%s: invalid variable name for name reference", target)
-	}
-	return r.failVar("`%s': not a valid identifier", target)
+	return r.invalidIdentErr(target)
 }
 
 // setVar sets a variable, reporting any error like [Runner.varErr].
@@ -854,6 +1073,10 @@ const randomMax = 32768
 // nameref followed already, as done by [Runner.assignVal] and
 // [Runner.resolveName], since declaring a nameref sets the nameref itself.
 func (r *Runner) setVarIn(name string, vr expand.Variable, scope declScope) error {
+	if name == "_" {
+		r.lastArg.set(vr.String())
+		return nil
+	}
 	if r.opts[optAllExport] {
 		vr.Exported = true
 	}
@@ -884,6 +1107,12 @@ func (r *Runner) setVarIn(name string, vr expand.Variable, scope declScope) erro
 		// Assigning to SECONDS sets the count it continues from.
 		n, _ := strconv.Atoi(vr.Str)
 		r.secondsBase = time.Now().Add(-time.Duration(n) * time.Second)
+	}
+	if name == "FUNCNEST" {
+		r.funcNest = int(atoi(vr.String()))
+	}
+	if name == "OPTIND" {
+		r.resetGetopts()
 	}
 	if name == "RANDOM" && vr.Kind == expand.String {
 		// Assigning to RANDOM seeds its generator; the stored value is never
@@ -916,7 +1145,9 @@ func (r *Runner) unsetElem(name, sub string) error {
 	switch vr.Kind {
 	case expand.Indexed:
 		if sub == "@" || sub == "*" {
-			return r.delVar(name)
+			// Like Bash, this only unsets the elements.
+			vr.List, vr.Indexes = []string{}, nil
+			return r.setVar(name, vr)
 		}
 		expr, err := newParser().Arithmetic(strings.NewReader(sub))
 		if err != nil {
@@ -939,12 +1170,12 @@ func (r *Runner) unsetElem(name, sub string) error {
 		vr.List, vr.Indexes = internal.DeleteIndexedElem(vr.List, vr.Indexes, k)
 		return r.setVar(name, vr)
 	case expand.Associative:
-		if sub == "@" || sub == "*" {
-			return r.delVar(name)
+		if vr.ReadOnly {
+			return r.failVar("unset: %s: cannot unset: readonly variable", name)
 		}
 		// TODO: only clone when inside a subshell and getting a var from outside for the first time
 		vr.Map = maps.Clone(vr.Map)
-		delete(vr.Map, sub)
+		delete(vr.Map, r.fieldKey(sub))
 		return r.setVar(name, vr)
 	case expand.String:
 		// A scalar can be unset via subscript zero.
@@ -959,11 +1190,12 @@ func (r *Runner) unsetElem(name, sub string) error {
 // setElem sets an element of an existing array without copying the others,
 // at key for an associative array and at index otherwise. It reports false,
 // changing nothing, when the variable must be set via [Runner.setVar].
+// The value must already be what the variable's attributes make of it.
 func (r *Runner) setElem(name string, assoc bool, index int, key, val string) bool {
 	if r.opts[optAllExport] {
 		return false
 	}
-	scope, vr := r.writeEnv.modifiable(name)
+	scope, vr := r.writeEnv.settable(name)
 	switch {
 	case vr == nil || len(vr.List) >= internal.MaxExpandFields || len(vr.Map) >= internal.MaxExpandFields:
 		return false
@@ -989,7 +1221,7 @@ func (r *Runner) appendElems(name string, vals []string) bool {
 	if r.opts[optAllExport] {
 		return false
 	}
-	scope, vr := r.writeEnv.modifiable(name)
+	scope, vr := r.writeEnv.settable(name)
 	if vr == nil || vr.Kind != expand.Indexed || len(vr.List)+len(vals) > internal.MaxExpandFields {
 		return false
 	}
@@ -1042,8 +1274,6 @@ func (r *Runner) intVar(name string) (int64, bool) {
 		if env == nil {
 			return 0, false
 		}
-	} else if name == "LINENO" {
-		return 0, false // depends on the expression's position
 	}
 	vr := r.lookupVar(name)
 	if vr.Kind != expand.String || !vr.Set {
@@ -1099,9 +1329,13 @@ func (r *Runner) assignInPlace(name string, prev expand.Variable, as *syntax.Ass
 		if prev.Str == "" {
 			return false, nil
 		}
-		name, prev = prev.Resolve(r.writeEnv)
+		var err error
+		if name, prev, as, err = r.resolveAssign(prev, as); err != nil {
+			return true, err
+		}
 	}
-	if prev.ReadOnly || prev.Integer || prev.Lower || prev.Upper || r.opts[optAllExport] {
+	attrs := prev.Integer || prev.Lower || prev.Upper
+	if prev.ReadOnly || attrs && prev.Kind == expand.String || r.opts[optAllExport] {
 		return false, nil
 	}
 	exiting := r.exit.exiting
@@ -1126,6 +1360,14 @@ func (r *Runner) assignInPlace(name string, prev expand.Variable, as *syntax.Ass
 				break
 			}
 		}
+		if attrs {
+			for i, val := range vals {
+				var err error
+				if vals[i], err = r.convertAttrs(prev, val); err != nil {
+					return true, r.varErr(err)
+				}
+			}
+		}
 		if !r.appendElems(name, vals) {
 			prev.List, prev.Indexes = indexedElems(prev)
 			for _, val := range vals {
@@ -1143,6 +1385,7 @@ func (r *Runner) assignInPlace(name string, prev expand.Variable, as *syntax.Ass
 			if str = r.assignWord(as.Value); abandoned() {
 				return true, errAbandoned
 			}
+			prev = r.reread(name, prev, as.Value)
 		}
 		assoc := prev.Kind == expand.Associative
 		index, key, old := 0, "0", ""
@@ -1161,13 +1404,22 @@ func (r *Runner) assignInPlace(name string, prev expand.Variable, as *syntax.Ass
 				}
 				var ok bool
 				if index, ok = internal.IndexedAbs(prev.List, prev.Indexes, i); !ok {
-					return true, r.failVar("%s[%s]: bad array subscript", name, r.assocKey(as.Index))
+					return true, r.failVar("%s[%s]: bad array subscript", name, subscriptText(as.Index))
 				}
 			}
 			old, _ = internal.IndexedElem(prev.List, prev.Indexes, index)
 		}
 		if as.Append {
-			str = old + str
+			var err error
+			if str, err = r.appendValue(prev, old, str); err != nil {
+				return true, err
+			}
+		}
+		if attrs {
+			var err error
+			if str, err = r.convertAttrs(prev, str); err != nil {
+				return true, r.varErr(err)
+			}
 		}
 		if len(str) > internal.MaxExpandSize {
 			r.expandErr(internal.Fatalf("%s: value would exceed %d bytes", name, internal.MaxExpandSize))
@@ -1228,13 +1480,50 @@ func (r *Runner) assignInPlace(name string, prev expand.Variable, as *syntax.Ass
 	return false, nil
 }
 
+// reread updates the value of a variable which is about to be assigned to, as
+// expanding the new one may have changed it: x+=$((x=5)) results in 55.
+func (r *Runner) reread(name string, prev expand.Variable, val *syntax.Word) expand.Variable {
+	if !prev.Set || !mayAssign(val.Parts) {
+		return prev
+	}
+	if _, vr := r.resolveName(name); vr.Set && vr.Kind == prev.Kind {
+		prev.Str, prev.List, prev.Indexes, prev.Map = vr.Str, vr.List, vr.Indexes, vr.Map
+	}
+	return prev
+}
+
+// mayAssign reports whether expanding a word could assign to any variable.
+func mayAssign(parts []syntax.WordPart) bool {
+	for _, part := range parts {
+		switch part := part.(type) {
+		case *syntax.Lit, *syntax.SglQuoted, *syntax.CmdSubst, *syntax.ProcSubst:
+		case *syntax.DblQuoted:
+			if mayAssign(part.Parts) {
+				return true
+			}
+		case *syntax.ParamExp:
+			if !expand.PlainParam(part) {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
+}
+
 func (r *Runner) setFunc(name string, body *syntax.Stmt) {
+	if r.funcAttrs[name].readonly {
+		r.errf("%s: readonly function\n", name)
+		r.exit.code = 1
+		return
+	}
 	r.unshareFuncs()
 	if r.Funcs == nil {
 		r.Funcs = make(map[string]*syntax.Stmt, 4)
 	}
 	r.Funcs[name] = body
-	r.funcGen++
+	r.funcsChanged()
 }
 
 // assocKey expands an associative array subscript into its key.
@@ -1263,11 +1552,24 @@ func (r *Runner) assignIndex(name string, index syntax.ArithmExpr) (int, error) 
 }
 
 func (r *Runner) badSubscript(name string, index syntax.ArithmExpr) error {
-	var sb strings.Builder
-	syntax.NewPrinter().Print(&sb, index)
-	err := internal.Fatalf("%s[%s]: bad array subscript", name, sb.String())
+	err := internal.Fatalf("%s[%s]: bad array subscript", name, subscriptText(index))
 	r.expandErr(err)
 	return err
+}
+
+// subscriptText returns a subscript as it was written, for an error. Expanding
+// it once more could have effects.
+func subscriptText(index syntax.ArithmExpr) string {
+	printer := syntax.NewPrinter(syntax.SingleLine(true))
+	var sb strings.Builder
+	for _, part := range arithm.Word(index).Parts {
+		if sq, ok := part.(*syntax.SglQuoted); ok && !sq.Left.IsValid() {
+			sb.WriteString(sq.Value) // an operator
+		} else {
+			printer.Print(&sb, part)
+		}
+	}
+	return sb.String()
 }
 
 func stringIndex(index syntax.ArithmExpr) bool {
@@ -1342,6 +1644,7 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 		if str = r.assignWord(as.Value); abandoned() {
 			return name, prev, errAbandoned
 		}
+		prev = r.reread(name, prev, as.Value)
 	}
 	if prev.Kind == expand.NameRef && prev.Str == "" && valType != "-n" {
 		// Assigning to a nameref without a target, like `declare -n r; r=x`,
@@ -1356,8 +1659,11 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 	if valType != "-n" {
 		// Assigning to a nameref assigns to the variable it refers to,
 		// unless we are declaring the nameref itself.
-		if n, v := prev.Resolve(r.writeEnv); n != "" {
-			name, prev = n, v
+		if prev.Kind == expand.NameRef {
+			var err error
+			if name, prev, as, err = r.resolveAssign(prev, as); err != nil {
+				return name, prev, err
+			}
 		}
 	}
 	prev, err := r.convertKind(name, prev, valType)
@@ -1385,7 +1691,10 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 			prev.Map = make(map[string]string)
 		}
 		if as.Append {
-			str = prev.Map[key] + str
+			var err error
+			if str, err = r.appendValue(prev, prev.Map[key], str); err != nil {
+				return name, prev, err
+			}
 		}
 		prev.Map[key] = str
 	case prev.Kind == expand.Indexed || as.Index != nil:
@@ -1399,22 +1708,24 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 			}
 			var ok bool
 			if k, ok = internal.IndexedAbs(list, indexes, i); !ok {
-				return name, prev, r.failVar("%s[%s]: bad array subscript", name, r.assocKey(as.Index))
+				return name, prev, r.failVar("%s[%s]: bad array subscript", name, subscriptText(as.Index))
 			}
 		}
 		if as.Append {
 			old, _ := internal.IndexedElem(list, indexes, k)
-			str = old + str
+			var err error
+			if str, err = r.appendValue(prev, old, str); err != nil {
+				return name, prev, err
+			}
 		}
 		list, indexes = internal.SetIndexedElem(list, indexes, k, str)
 		prev.Kind, prev.Str = expand.Indexed, ""
 		prev.List, prev.Indexes = list, indexes
 	default:
 		if as.Append && prev.Kind == expand.String {
-			if prev.Integer {
-				str = "(" + prev.Str + ")+(" + str + ")" // evaluated by setVarIn
-			} else {
-				str = prev.Str + str
+			var err error
+			if str, err = r.appendValue(prev, prev.Str, str); err != nil {
+				return name, prev, err
 			}
 		}
 		prev.Kind, prev.Str = expand.String, str
@@ -1426,6 +1737,39 @@ func (r *Runner) assignVal(name string, prev expand.Variable, as *syntax.Assign,
 	}
 	prev.Set = true
 	return name, prev, nil
+}
+
+// appendValue returns the result of += given the old value, which is a sum for
+// a variable with the integer attribute.
+func (r *Runner) appendValue(vr expand.Variable, old, val string) (string, error) {
+	if !vr.Integer {
+		return old + val, nil
+	}
+	sum := 0
+	for _, s := range []string{old, val} {
+		n, err := expand.ArithmString(r.ecfg, "", s)
+		if err != nil {
+			return "", r.varErr(internal.Fatal(err))
+		}
+		sum += n
+	}
+	return strconv.Itoa(sum), nil
+}
+
+// resolveAssign follows the nameref vr for an assignment, which it returns
+// along with the variable to assign to. It differs from the given one if the
+// nameref refers to an array element.
+func (r *Runner) resolveAssign(vr expand.Variable, as *syntax.Assign) (string, expand.Variable, *syntax.Assign, error) {
+	name, target := vr.Resolve(expandEnv{r})
+	base, sub, ok := cutElemSubscript(name)
+	if !ok {
+		return name, target, as, nil
+	}
+	if as.Index != nil || as.Array != nil {
+		return name, target, as, r.invalidIdentErr(name)
+	}
+	as, err := r.elemAssign(base, sub, as, false)
+	return base, r.lookupVar(base), as, err
 }
 
 // assignArray implements [Runner.assignVal] for an array value,
@@ -1473,7 +1817,11 @@ func (r *Runner) assignArray(name string, prev expand.Variable, as *syntax.Assig
 				if abandoned() {
 					return prev, errAbandoned
 				}
-				amap[key] = r.assignWord(elem.Value)
+				val := r.assignWord(elem.Value)
+				if elem.Append {
+					val = amap[key] + val
+				}
+				amap[key] = val
 				if abandoned() {
 					return prev, errAbandoned
 				}
@@ -1506,13 +1854,27 @@ func (r *Runner) assignArray(name string, prev expand.Variable, as *syntax.Assig
 			if index, ok = internal.IndexedAbs(list, indexes, i); !ok {
 				return prev, r.failVar("%s: bad array subscript", name)
 			}
-			list, indexes = internal.SetIndexedElem(list, indexes, index, r.assignWord(elem.Value))
+			val := r.assignWord(elem.Value)
+			if elem.Append {
+				old, _ := internal.IndexedElem(list, indexes, index)
+				val = old + val
+			}
+			list, indexes = internal.SetIndexedElem(list, indexes, index, val)
 			index++
 		} else {
 			// Implicit index, advancing for every word.
-			for _, val := range r.fields(elem.Value) {
-				list, indexes = internal.SetIndexedElem(list, indexes, index, val)
-				index++
+			vals := r.fields(elem.Value)
+			switch {
+			case indexes != nil || index != len(list):
+				for _, val := range vals {
+					list, indexes = internal.SetIndexedElem(list, indexes, index, val)
+					index++
+				}
+			case list == nil:
+				list, index = vals, len(vals)
+			default:
+				list = append(list, vals...)
+				index = len(list)
 			}
 		}
 		if abandoned() {
@@ -1537,24 +1899,7 @@ func (r *Runner) assignArray(name string, prev expand.Variable, as *syntax.Assig
 // applyAttrs transforms a value being assigned as its attributes say:
 // declare -i evaluates it as arithmetic, -l and -u change its case.
 func (r *Runner) applyAttrs(vr expand.Variable) (expand.Variable, error) {
-	conv := func(s string) (string, error) {
-		switch {
-		case vr.Integer:
-			if strings.TrimSpace(s) == "" {
-				return "0", nil
-			}
-			n, err := expand.ArithmString(r.ecfg, "", s)
-			if err != nil {
-				return "", internal.Fatal(err)
-			}
-			return strconv.Itoa(n), nil
-		case vr.Lower:
-			return strings.ToLower(s), nil
-		case vr.Upper:
-			return strings.ToUpper(s), nil
-		}
-		return s, nil
-	}
+	conv := func(s string) (string, error) { return r.convertAttrs(vr, s) }
 	var err error
 	switch vr.Kind {
 	case expand.String:
@@ -1579,4 +1924,27 @@ func (r *Runner) applyAttrs(vr expand.Variable) (expand.Variable, error) {
 		vr.Map = m
 	}
 	return vr, err
+}
+
+// convertAttrs is [Runner.applyAttrs] for the value of a string or element.
+func (r *Runner) convertAttrs(vr expand.Variable, s string) (string, error) {
+	switch {
+	case vr.Integer:
+		if plainInt(s) {
+			return s, nil
+		}
+		if strings.TrimSpace(s) == "" {
+			return "0", nil
+		}
+		n, err := expand.ArithmString(r.ecfg, "", s)
+		if err != nil {
+			return "", internal.Fatal(err)
+		}
+		return strconv.Itoa(n), nil
+	case vr.Lower:
+		return strings.ToLower(s), nil
+	case vr.Upper:
+		return strings.ToUpper(s), nil
+	}
+	return s, nil
 }

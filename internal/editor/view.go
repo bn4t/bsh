@@ -43,21 +43,29 @@ func (m *model) view(final bool) (string, int, int) {
 		b.WriteString("\n")
 		b.WriteString(m.renderMenu())
 	}
-	return b.String(), cx, cy
+	return clip(b.String(), cx, cy, m.height)
+}
+
+// clip returns the rows of a view which fit on the screen, around the cursor.
+func clip(view string, cx, cy, height int) (string, int, int) {
+	rows := strings.Split(view, "\n")
+	if len(rows) <= height {
+		return view, cx, cy
+	}
+	first := max(0, cy-height+1)
+	above := strings.Join(rows[:first], "")
+	return term.Styles(above) + strings.Join(rows[first:first+height], "\n"), cx, cy - first
 }
 
 // renderEditor renders prompt + buffer (+ ghost suggestion), wrapped to the
 // terminal width, and returns the cursor's cell position within it.
 func (m *model) renderEditor(final bool) (string, int, int) {
-	text := m.text()
+	text := term.MarkControls(m.text())
 	hl := text
 	if m.cfg.Highlight != nil {
-		hl = m.cfg.Highlight(text)
-	}
-	hlLines := strings.Split(hl, "\n")
-	plainLines := strings.Split(text, "\n")
-	if len(hlLines) != len(plainLines) {
-		hlLines = plainLines // highlighter broke the line structure; ignore it
+		if hl = m.cfg.Highlight(text); strings.Count(hl, "\n") != strings.Count(text, "\n") {
+			hl = text // highlighter broke the line structure; ignore it
+		}
 	}
 	cont := m.cfg.ContPrompt
 	if cont == "" {
@@ -65,56 +73,43 @@ func (m *model) renderEditor(final bool) (string, int, int) {
 	}
 
 	curLine, curCol := lineCol(m.buf, m.pos)
-	width := max(m.width, 1)
-
-	var out []string
-	cx, cy := 0, 0
-	rowsBefore := 0
-	for i, line := range hlLines {
-		prefix := cont
-		if i == 0 {
-			prefix = m.cfg.Prompt
-		}
-		// The prompt itself may span several lines.
+	w := term.NewWrapper(m.width)
+	w.Write(m.cfg.Prompt) // which may span several lines
+	for i := 0; ; i++ {
+		line, rest, more := strings.Cut(hl, "\n")
 		if i == curLine {
-			plainBefore := string([]rune(plainLines[i])[:curCol])
-			lastPrefixLine := prefix
-			extra := 0
-			if k := strings.LastIndex(prefix, "\n"); k >= 0 {
-				lastPrefixLine = prefix[k+1:]
-				extra = len(strings.Split(term.Wrap(prefix[:k], width), "\n"))
-			}
-			x, y := wrapCursor(lastPrefixLine+plainBefore, width)
-			cx, cy = x, rowsBefore+extra+y
+			w.Mark(curCol)
 		}
-		rendered := prefix + line
-		if i == len(hlLines)-1 && !final {
-			if g := m.ghost(); g != "" {
-				if k := strings.IndexByte(g, '\n'); k >= 0 {
-					g = g[:k] + " …"
-				}
-				rendered += ghostStyle.Render(g)
-			}
+		w.Write(line)
+		if !more {
+			break
 		}
-		if i == curLine && !final && curCol == len([]rune(plainLines[i])) {
-			rendered += " " // room for the cursor at the end of the line
+		if i == curLine && !final {
+			w.EndMark()
 		}
-		wrapped := term.Wrap(rendered, width)
-		rowsBefore += strings.Count(wrapped, "\n") + 1
-		out = append(out, wrapped)
+		w.Write("\n")
+		w.Write(cont)
+		hl = rest
 	}
-	return strings.Join(out, "\n"), cx, cy
+	if !final {
+		// The cursor goes on the first character of the suggestion.
+		if g := m.ghost(); g != "" {
+			if k := strings.IndexByte(g, '\n'); k >= 0 {
+				g = g[:k] + " …"
+			}
+			w.Write(ghostStyle.Render(term.MarkControls(g)))
+		}
+		w.EndMark()
+	}
+	cx, cy := w.Cursor()
+	return w.String(), cx, cy
 }
 
 // renderMenu renders completion candidates in a grid.
 func (m *model) renderMenu() string {
 	c := m.comp
-	width := max(m.width, 20)
-	colW := 0
-	for _, cand := range c.cands {
-		colW = max(colW, term.StringWidth(cand.Display))
-	}
-	colW = min(colW+2, width)
+	width := m.width
+	colW := min(c.width+2, width)
 	cols := max(1, width/colW)
 	rows := (len(c.cands) + cols - 1) / cols
 	maxRows := max(3, min(10, m.height-countLines(m.buf)-3))
@@ -132,7 +127,7 @@ func (m *model) renderMenu() string {
 			if i >= len(c.cands) {
 				break
 			}
-			d := term.Truncate(c.cands[i].Display, colW-1, "…")
+			d := term.Truncate(c.labels[i], max(colW-1, 1), "…")
 			cell := d + strings.Repeat(" ", max(0, colW-term.StringWidth(d)))
 			if i == c.sel {
 				line.WriteString(menuSelStyle.Render(strings.TrimRight(cell, " ")))
@@ -152,19 +147,26 @@ func (m *model) renderMenu() string {
 // renderSearch renders the Ctrl-R panel and the cursor position in it.
 func (m *model) renderSearch() (string, int, int) {
 	s := m.search
-	width := max(m.width, 20)
+	width := m.width
 	label := searchLabel.Render("history") + dimStyle.Render(" ("+s.scope.String()+") ") + "› "
+	labelW := term.StringWidth(label)
+	// Scroll a long query so that the cursor stays visible.
+	avail := max(1, width-labelW-1)
+	from := 0
+	for from < s.pos && term.StringWidth(term.Visible(string(s.query[from:s.pos]))) > avail {
+		from = charRight(s.query, from)
+	}
+	cx := labelW + term.StringWidth(term.Visible(string(s.query[from:s.pos])))
 	q := string(s.query)
 	count := ""
 	if s.loaded {
 		count = itoa(min(s.sel+1, len(s.results))) + "/" + itoa(len(s.results))
 	}
-	header := label + q
+	header := label + term.Truncate(term.Visible(string(s.query[from:])), avail, "")
 	pad := width - term.StringWidth(header) - term.StringWidth(count) - 1
 	if pad > 0 {
 		header += strings.Repeat(" ", pad) + dimStyle.Render(count)
 	}
-	cx := term.StringWidth(label) + term.StringWidth(string(s.query[:s.pos]))
 
 	rows := m.searchRows()
 	first := 0
@@ -179,7 +181,7 @@ func (m *model) renderSearch() (string, int, int) {
 	terms := strings.Fields(strings.ToLower(q))
 	for i := first; i < len(s.results) && i < first+rows; i++ {
 		e := s.results[i]
-		cmd := strings.ReplaceAll(e.Command, "\n", " ⏎ ")
+		cmd := term.Visible(strings.ReplaceAll(e.Command, "\n", " ⏎ "))
 		meta := relTime(e.StartedAt)
 		if e.Cwd != "" && s.scope != history.ScopeCwd {
 			meta = shortDir(e.Cwd) + "  " + meta
@@ -204,7 +206,10 @@ func (m *model) renderSearch() (string, int, int) {
 		}
 	}
 	lines = append(lines, dimStyle.Render("  ↑↓ select · enter run · tab edit · ctrl-r scope · esc cancel"))
-	return strings.Join(lines, "\n"), cx, 0
+	for i, line := range lines {
+		lines[i] = term.Truncate(line, width, "")
+	}
+	return strings.Join(lines, "\n"), min(cx, width-1), 0
 }
 
 // highlightTerms emphasizes case-insensitive occurrences of terms in s.
@@ -249,6 +254,7 @@ func shortDir(dir string) string {
 	if home := homeDir(); home != "" && (dir == home || strings.HasPrefix(dir, home+"/")) {
 		dir = "~" + dir[len(home):]
 	}
+	dir = term.Visible(dir)
 	if term.StringWidth(dir) > 24 {
 		dir = "…/" + filepath.Base(dir)
 	}

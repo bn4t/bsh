@@ -55,3 +55,5 @@ var sigNames = map[syscall.Signal]string{
 	syscall.SIGEMT:    "SIGEMT",
 	syscall.SIGINFO:   "SIGINFO",
 }
+
+func dup2(from, to int) error { return syscall.Dup2(from, to) }

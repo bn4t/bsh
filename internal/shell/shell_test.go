@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bn4t/bsh/internal/editor"
 	"github.com/bn4t/bsh/internal/history"
@@ -151,56 +152,6 @@ func TestPromptEscapes(t *testing.T) {
 	}
 }
 
-func TestSelectWords(t *testing.T) {
-	cmd := `cp "a b.txt" dir/c.tar.gz > out.log`
-	for _, tc := range []struct{ des, want string }{
-		{"0", "cp"},
-		{"^", `"a b.txt"`},
-		{"$", "out.log"},
-		{"*", `"a b.txt" dir/c.tar.gz > out.log`},
-		{"1-2", `"a b.txt" dir/c.tar.gz`},
-		{"2*", "dir/c.tar.gz > out.log"},
-		{"-1", `cp "a b.txt"`},
-	} {
-		got, err := selectWords(cmd, tc.des)
-		if err != nil || got != tc.want {
-			t.Errorf("selectWords(%q) = %q, %v; want %q", tc.des, got, err, tc.want)
-		}
-	}
-	if _, err := selectWords(cmd, "9"); err == nil {
-		t.Error("out of range word should fail")
-	}
-}
-
-func TestExpandEvent(t *testing.T) {
-	entries := []history.Entry{
-		{ID: 3, Command: "tar xzf dir/pkg.tar.gz"},
-		{ID: 2, Command: "git commit -m 'x y'"},
-		{ID: 1, Command: "ls -la"},
-	}
-	prev := func() []history.Entry { return entries }
-	for _, tc := range []struct{ in, want string }{
-		{"!!", "tar xzf dir/pkg.tar.gz"},
-		{"!-2", "git commit -m 'x y'"},
-		{"!1", "ls -la"},
-		{"!gi", "git commit -m 'x y'"},
-		{"!?la?", "ls -la"},
-		{"!$", "dir/pkg.tar.gz"},
-		{"!$:t", "pkg.tar.gz"},
-		{"!$:h", "dir"},
-		{"!$:t:r", "pkg.tar"},
-		{"!git:$", "'x y'"},
-	} {
-		got, n, err := expandEvent(tc.in, prev)
-		if err != nil || got != tc.want || n != len(tc.in) {
-			t.Errorf("expandEvent(%q) = %q, %d, %v; want %q", tc.in, got, n, err, tc.want)
-		}
-	}
-	if _, _, err := expandEvent("!nope", prev); err == nil {
-		t.Error("unknown event should fail")
-	}
-}
-
 func TestEditDistance(t *testing.T) {
 	for _, tc := range []struct {
 		a, b string
@@ -228,12 +179,12 @@ func TestExpandHistoryLeavesShellSyntax(t *testing.T) {
 	if _, err := sh.hist.Add(context.Background(), history.Entry{Command: "echo previous", Cwd: dir}); err != nil {
 		t.Fatal(err)
 	}
-	if got, _, err := sh.expandHistory("!!; !$"); err != nil || got != "echo previous; previous" {
-		t.Fatalf("expandHistory = %q, %v", got, err)
+	if got, err := sh.expandHistory("!!; !$"); err != nil || got.line != "echo previous; previous" {
+		t.Fatalf("expandHistory = %q, %v", got.line, err)
 	}
 	for _, line := range []string{"kill $!;", "echo ${!prefix*}", "[[ ! -f x ]]", "a != b", "echo 'hi!x'", "x!;y"} {
-		if got, changed, err := sh.expandHistory(line); changed || err != nil || got != line {
-			t.Errorf("expandHistory(%q) = %q, %v, %v", line, got, changed, err)
+		if got, err := sh.expandHistory(line); got.changed || err != nil || got.line != line {
+			t.Errorf("expandHistory(%q) = %+v, %v", line, got, err)
 		}
 	}
 }
@@ -405,5 +356,21 @@ complete -F _bshtestcmd bshtestcmd
 	}
 	if got := values("bshtestcmd --level "); !slices.Equal(got, []string{"high ", "low "}) {
 		t.Errorf("prev = %q", got)
+	}
+}
+
+// Spaces around a command aren't recorded, unless they are part of it.
+func TestRecordKeepsEscapedSpace(t *testing.T) {
+	sh := histShell(t)
+	for line, want := range map[string]string{
+		"echo a  ":   "echo a",
+		`echo b\  `:  `echo b\ `,
+		`echo c\\  `: `echo c\\`,
+		"echo d\n":   "echo d",
+	} {
+		sh.record(line, "/", 0, time.Now(), 0)
+		if got, _ := sh.hist.Last(context.Background()); got != want {
+			t.Errorf("%q is recorded as %q, want %q", line, got, want)
+		}
 	}
 }

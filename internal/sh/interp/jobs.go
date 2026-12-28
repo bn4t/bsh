@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -28,6 +29,8 @@ var signalNames = [...]string{1: "HUP", 2: "INT", 3: "QUIT", 6: "ABRT", 9: "KILL
 
 // killSignal is the cause with which the kill builtin cancels a job.
 type killSignal uint8
+
+func (s killSignal) Signal() syscall.Signal { return syscall.Signal(s) }
 
 func (s killSignal) Error() string {
 	if int(s) < len(signalNames) && signalNames[s] != "" {
@@ -80,11 +83,28 @@ func jobText(bg *bgProc) string {
 	return sb.String()
 }
 
+// knownJobs returns the jobs which the jobs builtin lists in the subshells of
+// pipelines and command substitutions, which have none of their own yet.
+func (r *Runner) knownJobs() []bgProc {
+	if len(r.bgProcs) == 0 {
+		return r.parentJobs
+	}
+	for i := range r.bgProcs {
+		r.bgProcID(&r.bgProcs[i]) // which can only be received once
+	}
+	return r.bgProcs
+}
+
 // jobList returns the jobs not yet disowned nor reported as finished.
 func (r *Runner) jobList() []*bgProc {
 	var jobs []*bgProc
-	for i := range r.bgProcs {
-		if bg := &r.bgProcs[i]; !bg.procSubst && !bg.hidden {
+	bgProcs := r.bgProcs
+	if len(bgProcs) == 0 && len(r.parentJobs) > 0 {
+		r.parentJobs = slices.Clone(r.parentJobs)
+		bgProcs = r.parentJobs
+	}
+	for i := range bgProcs {
+		if bg := &bgProcs[i]; !bg.procSubst && !bg.hidden {
 			jobs = append(jobs, bg)
 		}
 	}
@@ -118,8 +138,12 @@ func (r *Runner) findJob(spec string) (*bgProc, error) {
 			match = jobs[i]
 		}
 	default:
+		matches := strings.HasPrefix
+		if sub, ok := strings.CutPrefix(rest, "?"); ok {
+			rest, matches = sub, strings.Contains
+		}
 		for _, bg := range jobs {
-			if strings.HasPrefix(jobText(bg), rest) {
+			if matches(jobText(bg), rest) {
 				if match != nil {
 					return nil, fmt.Errorf("%s: ambiguous job spec", rest)
 				}
@@ -147,16 +171,187 @@ func (r *Runner) findJobs(name string, specs []string) (jobs []*bgProc, exit exi
 	return jobs, exit
 }
 
-func (r *Runner) jobsBuiltin(args []string) exitStatus {
-	form := "" // like Bash, the last of -n and -p wins
+// waitBuiltin implements wait [-fn] [-p var] [id ...].
+func (r *Runner) waitBuiltin(ctx context.Context, args []string) exitStatus {
+	fp := flagParser{remaining: args}
+	next, pidVar := false, ""
+	for fp.more() {
+		switch flag := fp.flag(); flag {
+		case "-n":
+			next = true
+		case "-f":
+			// Waiting for a job to finish rather than change state is
+			// all wait does.
+		case "-p":
+			var ok bool
+			if pidVar, ok = fp.optValue(); !ok {
+				r.errf("wait: -p: option requires an argument\n")
+				return exitStatus{code: 2}
+			}
+		default:
+			return r.badOption("wait", flag)
+		}
+	}
+	if pidVar != "" && r.lookupVar(pidVar).Declared() {
+		// It is only set once a job finished.
+		if err := r.varErr(r.delVar(pidVar)); err != nil {
+			return exitStatus{code: 1}
+		}
+	}
+	finished := func(bg *bgProc) exitStatus {
+		bg.hidden = true
+		if pidVar != "" {
+			r.setVarString(pidVar, r.bgProcID(bg))
+		}
+		return *bg.exit
+	}
+	specs := fp.args()
+	if len(specs) == 0 && !next {
+		return r.waitAll(ctx)
+	}
+
+	var exit exitStatus
+	var jobs []*bgProc
+	for _, spec := range specs {
+		bg, err := r.waitedJob(spec)
+		switch {
+		case err != nil:
+			r.errf("wait: %v\n", err)
+			exit = exitStatus{code: 127}
+			if errors.Is(err, errNoPid) {
+				exit.code = 1
+			}
+		case next:
+			jobs = append(jobs, bg)
+		case !r.waitTrapped(ctx, bg.done, &exit):
+			return exit
+		default:
+			exit = finished(bg)
+		}
+	}
+	if !next {
+		return exit
+	}
+	if len(specs) == 0 {
+		for i := range r.bgProcs {
+			if bg := &r.bgProcs[i]; !bg.hidden && !bg.procSubst {
+				jobs = append(jobs, bg)
+			}
+		}
+	}
+	bg, exit := r.waitAny(ctx, jobs)
+	if bg == nil {
+		return exit
+	}
+	return finished(bg)
+}
+
+// waitAll waits for all jobs. Like in bash, the status is always zero, and
+// the shell then forgets the jobs.
+func (r *Runner) waitAll(ctx context.Context) (exit exitStatus) {
+	for i := range r.bgProcs {
+		if bg := &r.bgProcs[i]; !bg.gone && !r.waitTrapped(ctx, bg.done, &exit) {
+			return exit
+		}
+	}
+	for _, done := range r.pipeProcSubsts {
+		if !r.waitTrapped(ctx, done, &exit) {
+			return exit
+		}
+	}
+	for i := range r.bgProcs {
+		r.bgProcs[i].hidden, r.bgProcs[i].gone = true, true
+	}
+	r.pipeProcSubsts = nil
+	return exit
+}
+
+var errNoPid = errors.New("not a pid or valid job spec")
+
+// waitedJob returns the job for an argument to wait.
+func (r *Runner) waitedJob(spec string) (*bgProc, error) {
+	if strings.HasPrefix(spec, "%") {
+		return r.findJob(spec)
+	}
+	if _, err := strconv.ParseUint(spec, 10, 64); err != nil {
+		return nil, fmt.Errorf("`%s': %w", spec, errNoPid)
+	}
+	if bg, ok := r.lookupBgProc(spec); ok {
+		return bg, nil
+	}
+	return nil, fmt.Errorf("pid %s is not a child of this shell", spec)
+}
+
+// waitAny waits for the first of the jobs to finish, and returns it. If there
+// is none, or a trapped signal arrives, it returns the status of wait.
+func (r *Runner) waitAny(ctx context.Context, jobs []*bgProc) (*bgProc, exitStatus) {
+	if len(jobs) == 0 {
+		return nil, exitStatus{code: 127}
+	}
+	// Those which already finished come first, except if waited for before.
+	for _, waited := range [...]bool{false, true} {
+		for _, bg := range jobs {
+			if isDone(bg.done) && bg.hidden == waited {
+				return bg, exitStatus{}
+			}
+		}
+	}
+	any := make(chan struct{})
+	stop := make(chan struct{})
+	defer close(stop)
+	var once sync.Once
+	for _, bg := range jobs {
+		go func() {
+			select {
+			case <-bg.done:
+				once.Do(func() { close(any) })
+			case <-stop:
+			}
+		}()
+	}
+	var exit exitStatus
+	if !r.waitTrapped(ctx, any, &exit) {
+		return nil, exit
+	}
+	for _, bg := range jobs {
+		if isDone(bg.done) {
+			return bg, exitStatus{}
+		}
+	}
+	panic("unreachable: no job is done")
+}
+
+// jobsBuiltin implements jobs [-lnprs] [jobspec ...] and
+// jobs -x command [args ...].
+func (r *Runner) jobsBuiltin(ctx context.Context, pos syntax.Pos, args []string) exitStatus {
+	form := "" // like Bash, the last of -l, -n and -p wins
+	state := ""
 	fp := flagParser{remaining: args}
 	for fp.more() {
 		switch flag := fp.flag(); flag {
-		case "-n", "-p":
+		case "-l", "-n", "-p":
 			form = flag
+		case "-r":
+			state = "Running"
+		case "-s":
+			state = "Stopped"
+		case "-x":
+			// Run a command with job specs replaced by process IDs.
+			args := slices.Clone(fp.args())
+			for i, arg := range args {
+				if strings.HasPrefix(arg, "%") {
+					if bg, err := r.findJob(arg); err == nil {
+						args[i] = r.bgProcID(bg)
+					}
+				}
+			}
+			if len(args) > 0 {
+				r.exit = exitStatus{}
+				r.call(ctx, pos, args)
+			}
+			return r.exit
 		default:
-			r.errf("jobs: invalid option %q\n", flag)
-			return exitStatus{code: 2}
+			return r.badOption("jobs", flag)
 		}
 	}
 	all := r.jobList()
@@ -166,6 +361,10 @@ func (r *Runner) jobsBuiltin(args []string) exitStatus {
 	}
 	for _, bg := range jobs {
 		done := isDone(bg.done)
+		status, _ := jobStatus(bg)
+		if state != "" && status != state {
+			continue
+		}
 		if form == "-p" {
 			r.outf("%s\n", r.bgProcID(bg))
 			continue // like Bash, this does not count as reporting the job
@@ -179,11 +378,14 @@ func (r *Runner) jobsBuiltin(args []string) exitStatus {
 		} else if n > 1 && bg == all[n-2] {
 			mark = "-"
 		}
-		status, _ := jobStatus(bg)
 		if status != "Running" {
 			suffix = ""
 		}
-		r.outf("[%d]%s  %-27s%s%s\n", bg.num, mark, status, jobText(bg), suffix)
+		pid := ""
+		if form == "-l" {
+			pid = r.bgProcID(bg) + " "
+		}
+		r.outf("[%d]%s  %s%-27s%s%s\n", bg.num, mark, pid, status, jobText(bg), suffix)
 		bg.notified = true
 		if status == "Stopped" {
 			bg.reportedStop = true // like bash, don't report it again at the prompt
@@ -195,28 +397,41 @@ func (r *Runner) jobsBuiltin(args []string) exitStatus {
 	return exit
 }
 
+// disownBuiltin implements disown [-h] [-ar] [jobspec ... | pid ...].
 func (r *Runner) disownBuiltin(args []string) exitStatus {
-	all := false
+	all, running, keep := false, false, false
 	fp := flagParser{remaining: args}
 	for fp.more() {
 		switch flag := fp.flag(); flag {
 		case "-a":
 			all = true
+		case "-r":
+			running = true
+		case "-h":
+			keep = true
 		default:
-			r.errf("disown: invalid option %q\n", flag)
-			return exitStatus{code: 2}
+			return r.badOption("disown", flag)
 		}
 	}
 	jobs, exit := r.jobList(), exitStatus{}
-	if !all {
-		specs := fp.args()
-		if len(specs) == 0 {
-			specs = []string{"%+"}
-		}
+	if specs := fp.args(); len(specs) > 0 {
 		jobs, exit = r.findJobs("disown", specs)
+	} else if !all && !running {
+		if len(jobs) == 0 {
+			r.errf("disown: current: no such job\n")
+			return exitStatus{code: 1}
+		}
+		jobs = jobs[len(jobs)-1:]
 	}
 	for _, bg := range jobs {
-		bg.hidden = true
+		if status, _ := jobStatus(bg); running && status != "Running" {
+			continue
+		}
+		if keep {
+			bg.noHangup = true
+		} else {
+			bg.hidden = true
+		}
 	}
 	return exit
 }
@@ -230,27 +445,7 @@ func (r *Runner) killBuiltin(ctx context.Context, args []string) exitStatus {
 		case "-":
 			opt = "TERM"
 		case "l", "L":
-			if len(args) == 0 {
-				for _, s := range allSignals() {
-					r.outf("%2d) SIG%s\n", int(s), signalName(s))
-				}
-			}
-			for _, arg := range args {
-				s, ok := parseKillSignal(arg)
-				if !ok || s == 0 {
-					r.errf("kill: %s: invalid signal specification\n", arg)
-					return exitStatus{code: 1}
-				}
-				if n, err := strconv.Atoi(arg); err == nil {
-					if n > 128 {
-						s = syscall.Signal(n - 128) // kill -l $? after a signal
-					}
-					r.outf("%s\n", signalName(s))
-				} else {
-					r.outf("%d\n", int(s))
-				}
-			}
-			return exitStatus{}
+			return r.listSignals(args)
 		case "s", "n":
 			if len(args) == 0 {
 				r.errf("kill: -%s: option requires an argument\n", opt)
@@ -268,58 +463,106 @@ func (r *Runner) killBuiltin(ctx context.Context, args []string) exitStatus {
 		args = args[1:]
 	}
 	if len(args) == 0 {
-		r.errf("kill: usage: kill [-s sigspec | -n signum | -sigspec] pid | jobspec ... or kill -l [sigspec]\n")
+		r.usage("kill")
 		return exitStatus{code: 2}
 	}
 	var exit exitStatus
 	for _, arg := range args {
-		// A process ID, or a process group as a negative number.
-		if pid, err := strconv.Atoi(arg); err == nil {
-			before := signalsCaught.Load()
-			if err := sendSignal(pid, sig); err != nil {
-				r.errf("kill: (%d) - %v\n", pid, err)
-				exit.code = 1
-			} else if pid == os.Getpid() || pid == 0 {
-				if !r.awaitOwnSignal(syscall.Signal(sig), before) && !r.interactive &&
-					(sig == syscall.SIGINT || sig == syscall.SIGTERM) {
-					// Without a trap, the signal ends a script: don't run
-					// the next command meanwhile.
-					select {
-					case <-ctx.Done():
-					case <-time.After(200 * time.Millisecond):
-					}
-				}
-			}
-			continue
-		}
-		bg, err := r.findJob(arg)
-		if err != nil {
+		if err := r.kill(ctx, arg, sig); err != nil {
 			r.errf("kill: %v\n", err)
-			exit.code = 1
-			continue
-		}
-		done := isDone(bg.done)
-		if bg.group != nil && !bg.group.done() {
-			if err := bg.group.signal(sig); err != nil {
-				r.errf("kill: %v\n", err)
-				exit.code = 1
-			}
-			if sig == syscall.SIGTERM || sig == syscall.SIGHUP {
-				_ = bg.group.signal(syscall.SIGCONT) // like bash: a stopped job can't die
-			}
-		}
-		switch {
-		case !done:
-			// The job may be shell code running as a goroutine.
-			if sig != 0 && terminates(sig) && sig < 256 {
-				bg.cancel(killSignal(sig))
-			}
-		case sig == 0:
-			r.errf("kill: (%s) - No such process\n", r.bgProcID(bg))
 			exit.code = 1
 		}
 	}
 	return exit
+}
+
+// listSignals implements kill -l.
+func (r *Runner) listSignals(args []string) exitStatus {
+	if len(args) == 0 {
+		for i, sig := range allSignals() {
+			sep := "\t"
+			if (i+1)%5 == 0 {
+				sep = "\n"
+			}
+			r.outf("%2d) SIG%s%s", int(sig), signalName(sig), sep)
+		}
+		r.out("\n")
+		return exitStatus{}
+	}
+	var exit exitStatus
+	for _, arg := range args {
+		n, err := strconv.Atoi(arg)
+		if err == nil && n > 128 {
+			n -= 128 // kill -l $? after a signal
+		}
+		if err == nil && n == 0 {
+			r.out("EXIT\n")
+		} else if sig, ok := parseKillSignal(arg); err != nil && ok {
+			r.outf("%d\n", int(sig))
+		} else if sig, ok := parseKillSignal(strconv.Itoa(n)); err == nil && ok {
+			r.outf("%s\n", signalName(sig))
+		} else {
+			r.errf("kill: %s: invalid signal specification\n", arg)
+			exit.code = 1
+		}
+	}
+	return exit
+}
+
+// kill sends a signal to a job, or to a process given by its ID, or to a
+// process group given by its negated ID.
+func (r *Runner) kill(ctx context.Context, arg string, sig syscall.Signal) error {
+	bg, err := r.findJob(arg)
+	pid, notPid := strconv.Atoi(arg)
+	if pid < -1 && bg == nil {
+		// The process group of a job may not be named after its $!.
+		if job, _ := r.findJob(arg[1:]); job != nil && job.group != nil {
+			bg = job
+		}
+	}
+	switch {
+	case bg != nil && bg.group != nil && !bg.group.done():
+		if err := bg.group.signal(sig); err != nil {
+			return err
+		}
+		if sig == syscall.SIGTERM || sig == syscall.SIGHUP {
+			_ = bg.group.signal(syscall.SIGCONT) // like bash: a stopped job can't die
+		}
+		if !isDone(bg.done) && terminates(sig) && sig != 0 {
+			// The job may be shell code too.
+			bg.cancel(killSignal(sig))
+		}
+		return nil
+	case bg != nil:
+		if pid, notPid = strconv.Atoi(r.bgProcID(bg)); notPid != nil {
+			return notPid
+		}
+	case strings.HasPrefix(arg, "%"):
+		return err
+	case notPid != nil:
+		return fmt.Errorf("`%s': not a pid or valid job spec", arg)
+	}
+	if pid > 0 && signalShell(pid, sig) {
+		return nil
+	}
+	self := pid == os.Getpid() || pid == 0 || pid == -os.Getpid()
+	if self {
+		needSignals()
+	}
+	before := signalsCaught.Load()
+	if err := sendSignal(pid, sig); err != nil {
+		return fmt.Errorf("(%d) - %s", pid, ErrText(err))
+	}
+	if self && sig != 0 && sig != syscall.SIGQUIT &&
+		!r.awaitOwnSignal(sig, before) && !r.interactive && terminates(sig) && !signalIgnored(sig) && !SignalIgnored(sig) {
+		// Without a trap, the signal ends a script: don't run the next
+		// command meanwhile.
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+	return nil
 }
 
 // parseKillSignal parses a signal name or number for the kill builtin.
@@ -338,6 +581,19 @@ func terminates(sig syscall.Signal) bool {
 		return false
 	}
 	return true
+}
+
+// updateMonitor applies set -m or +m in a script, where jobs then get process
+// groups of their own, and can be continued with fg.
+func (r *Runner) updateMonitor() {
+	if r.interactive || r.jc != nil && !r.jc.script {
+		return
+	}
+	if !r.opts[optMonitor] {
+		r.jc = nil
+	} else if r.jc == nil {
+		r.jc = newScriptJobControl()
+	}
 }
 
 // nextJobNum returns the number for a new job: one more than the highest
@@ -365,7 +621,7 @@ func (r *Runner) finishForegroundJob(ctx context.Context, g *jobGroup, node synt
 	if !g.stoppedInForeground() || g.done() {
 		return
 	}
-	bg := r.newBgProc()
+	bg, _ := newBgProc()
 	bg.group = g
 	bg.num = r.nextJobNum()
 	bg.cancel = func(error) {}
@@ -532,7 +788,7 @@ func (r *Runner) StoppedJobs() int {
 // that they can act on it, like bash does when an interactive shell exits.
 func (r *Runner) HangupJobs() {
 	for _, bg := range r.jobList() {
-		if bg.group != nil && !bg.group.done() {
+		if bg.group != nil && !bg.group.done() && !bg.noHangup {
 			_ = bg.group.signal(syscall.SIGHUP)
 			_ = bg.group.signal(syscall.SIGCONT)
 		}

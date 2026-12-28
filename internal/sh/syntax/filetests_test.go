@@ -4470,11 +4470,32 @@ var fileTests = []fileTestCase{
 		}, LangBash|LangMirBSDKorn|LangZsh),
 	),
 	fileTest(
-		[]string{`${foo///}`, `${foo//}`},
+		[]string{`${foo//}`},
 		langFile(&ParamExp{
 			Param: lit("foo"),
 			Repl:  &Replace{All: true},
 		}, LangBash|LangMirBSDKorn|LangZsh),
+	),
+	fileTest(
+		[]string{`${foo////}`, `${foo///}`},
+		langFile(&ParamExp{
+			Param: lit("foo"),
+			Repl:  &Replace{All: true, Orig: litWord("/")},
+		}, LangBash),
+	),
+	fileTest(
+		[]string{`${foo////-}`},
+		langFile(&ParamExp{
+			Param: lit("foo"),
+			Repl:  &Replace{All: true, Orig: litWord("/"), With: litWord("-")},
+		}, LangBash),
+	),
+	fileTest(
+		[]string{`${foo///b/-}`},
+		langFile(&ParamExp{
+			Param: lit("foo"),
+			Repl:  &Replace{All: true, Orig: litWord("/b"), With: litWord("-")},
+		}, LangBash),
 	),
 	fileTest(
 		[]string{`${foo/-//}`},
@@ -6307,7 +6328,8 @@ var fileTests = []fileTestCase{
 	fileTest(
 		[]string{"time --"},
 		langFile(litStmt("time", "--"), LangPOSIX),
-		langFile(&TimeClause{Stmt: litStmt("--")}, LangBash|LangMirBSDKorn|LangZsh),
+		langFile(&TimeClause{Stmt: litStmt("--")}, LangMirBSDKorn|LangZsh),
+		langSkip(LangBash),
 	),
 	fileTest(
 		[]string{"time foo"},

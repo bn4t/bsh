@@ -5,9 +5,9 @@ package history
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
+	"fmt"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"slices"
@@ -78,6 +78,7 @@ type Store struct {
 	log      *logFile
 	table    *table
 	imported int64 // last id imported from the SQLite database
+	base     int64 // the lowest id for entries which are newer than this session
 }
 
 // DefaultPath returns where the history lives: $BSH_HISTFILE, else
@@ -124,19 +125,45 @@ func Open(path string) (*Store, error) {
 	return s, nil
 }
 
-func newSessionID() string {
-	var b [8]byte
-	_, _ = rand.Read(b[:])
-	return hex.EncodeToString(b[:])
+// InMemory returns a history which isn't stored, for when the one at path can't
+// be written to. It starts with what path has, if that can be read.
+func InMemory(path string) *Store {
+	host, _ := os.Hostname()
+	s := &Store{Session: newSessionID(), hostname: host, table: newTable()}
+	if f, err := os.Open(path); err == nil {
+		defer f.Close()
+		if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && checkMagic(f) == nil {
+			s.log = &logFile{path: path, f: f, info: info, off: headerSize}
+			_ = s.read()
+			s.log = nil
+		}
+	}
+	s.base = s.table.next
+	s.loaded.Store(true)
+	return s
 }
 
-// Path returns where the history is stored.
-func (s *Store) Path() string { return s.log.path }
+func newSessionID() string {
+	// It only has to be unique, and crypto/rand would slow down every start of
+	// the shell, as it brings a lot of code to load.
+	return fmt.Sprintf("%016x", rand.Uint64())
+}
+
+// Path returns where the history is stored, or "" if it isn't.
+func (s *Store) Path() string {
+	if s.log == nil {
+		return ""
+	}
+	return s.log.path
+}
 
 // Close closes the history file.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.log == nil {
+		return nil
+	}
 	return s.log.f.Close()
 }
 
@@ -165,6 +192,9 @@ func (s *Store) Refresh() {
 
 // sync brings the table up to date with the file.
 func (s *Store) sync() error {
+	if s.log == nil {
+		return nil
+	}
 	if s.log.replaced() {
 		if err := s.log.open(); err != nil {
 			return err
@@ -176,7 +206,12 @@ func (s *Store) sync() error {
 
 func (s *Store) read() error {
 	var it item
-	err := s.log.read(func(payload []byte) error {
+	expect := func(size int) {
+		// Entries hardly take less than 64 bytes. Growing step by step would leave
+		// several times the memory needed to the garbage collector.
+		s.table.rows = slices.Grow(s.table.rows, size/64)
+	}
+	err := s.log.read(expect, func(payload []byte) error {
 		for len(payload) > 0 {
 			var err error
 			if payload, err = it.next(payload); err != nil {
@@ -186,7 +221,8 @@ func (s *Store) read() error {
 		}
 		return nil
 	})
-	if err == nil {
+	if err == nil && !s.loaded.Load() {
+		s.base = s.table.next
 		s.loaded.Store(true)
 	}
 	return err
@@ -204,6 +240,9 @@ func (s *Store) apply(it *item) {
 
 // locked runs fn while no other shell can write, with the table up to date.
 func (s *Store) locked(fn func() error) error {
+	if s.log == nil {
+		return fn()
+	}
 	reopened, err := s.log.lock()
 	if reopened {
 		s.table, s.imported = newTable(), 0
@@ -220,8 +259,10 @@ func (s *Store) locked(fn func() error) error {
 
 // write appends the items in payload, with the lock held.
 func (s *Store) write(payload []byte) error {
-	if err := s.log.append(payload); err != nil {
-		return err
+	if s.log != nil {
+		if err := s.log.append(payload); err != nil {
+			return err
+		}
 	}
 	var it item
 	for len(payload) > 0 {
@@ -287,11 +328,38 @@ func (s *Store) query(fn func(t *table)) error {
 
 // Last returns the most recent command recorded in this session, if any.
 func (s *Store) Last(ctx context.Context) (cmd string, ok bool) {
-	found, _ := s.Search(ctx, Query{Scope: ScopeSession, Session: s.Session, Limit: 1})
-	if len(found) == 0 {
-		return "", false
-	}
-	return found[0].Command, true
+	_ = s.query(func(t *table) {
+		own, known := t.byStr[s.Session]
+		for i := len(t.rows) - 1; known && i >= 0 && !ok; i-- {
+			if r := &t.rows[i]; r.session == own {
+				cmd, ok = t.cmds[r.cmd].text, true
+			}
+		}
+	})
+	return cmd, ok
+}
+
+// Previous calls fn with the commands which come before the next one, newest
+// first, until it returns false. These are the ones that a session of bash would
+// have: its own, and what the history had when it started, but not what others
+// ran since.
+func (s *Store) Previous(fn func(e Entry) bool) {
+	_ = s.query(func(t *table) {
+		own, ok := t.byStr[s.Session]
+		for i := len(t.rows) - 1; i >= 0; i-- {
+			r := &t.rows[i]
+			if (r.id < s.base || ok && r.session == own) && !fn(t.entry(r)) {
+				return
+			}
+		}
+	})
+}
+
+// NextID returns the id which the next entry will get, unless another session
+// adds one before.
+func (s *Store) NextID() (id int64) {
+	_ = s.memory(func(t *table) { id = t.next })
+	return id
 }
 
 // Search runs q and returns matching entries, newest first. Terms match
@@ -357,7 +425,7 @@ func (s *Store) remove(del func(t *table, r *row) bool) (int64, error) {
 			}
 			e := t.entry(&t.rows[i])
 			payload = appendEntry(payload, e.ID, &e)
-			if len(payload) >= rewriteFrame {
+			if len(payload) >= rewriteFrame && s.log != nil {
 				frames = appendFrame(frames, payload)
 				payload = payload[:0]
 			}
@@ -366,7 +434,12 @@ func (s *Store) remove(del func(t *table, r *row) bool) (int64, error) {
 			return nil
 		}
 		// This must come last, as entries with a lower id are ignored after it.
-		frames = appendFrame(frames, appendState(payload, t.next, s.imported))
+		payload = appendState(payload, t.next, s.imported)
+		if s.log == nil {
+			s.table = newTable()
+			return s.write(payload)
+		}
+		frames = appendFrame(frames, payload)
 		if err := s.log.rewrite(frames); err != nil {
 			n = 0
 			return err

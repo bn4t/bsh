@@ -7,6 +7,7 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -190,7 +191,8 @@ func Test_globUnixPaths(t *testing.T) {
 		"etc/hosts": {},
 	}
 	cfg := &Config{
-		ReadDir2: func(path string) ([]fs.DirEntry, error) {
+		ReadDir2: func(name string) ([]fs.DirEntry, error) {
+			path := path.Clean(name) // it may have ".." elements
 			if path == "/" {
 				return fs.ReadDir(fsys, ".")
 			}

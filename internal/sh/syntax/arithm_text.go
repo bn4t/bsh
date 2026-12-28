@@ -13,7 +13,9 @@ import (
 // Bash, as Bash only parses expressions when it evaluates them. Those which
 // can't be parsed result in [*ArithmText] nodes, rather than in errors.
 //
-// It also tells $((cmd); cmd) and ((cmd); cmd) apart from arithmetic.
+// It also tells $((cmd); cmd) and ((cmd); cmd) apart from arithmetic, and keeps
+// bad substitutions such as ${x y} as [ParamExp.Bad], as Bash rejects them only
+// once they're expanded.
 func ArithmTexts(enabled bool) ParserOption {
 	return func(p *Parser) { p.arithmTexts = enabled }
 }
@@ -133,7 +135,7 @@ func (p *Parser) arithmTextUntil(end arithmEndKind) *ArithmText {
 	p.arithmText, p.quote = arithmTextState{end: end}, arithmTextQuote
 	x := &ArithmText{ValuePos: p.nextPos()}
 	p.next()
-	x.Parts = p.wordParts(nil)
+	x.Parts = p.wordParts()
 	x.ValueEnd = p.nextPos()
 	p.arithmText, p.quote = oldState, oldQuote
 	if len(x.Parts) > 0 {
@@ -257,8 +259,11 @@ type parserMark struct {
 	hdocClosePos    Pos
 	openNodes       int
 	openBquotes     int
-	openBquoteDbls  int
+	bquoteDbls      uint64
 	lastBquoteEsc   int
+	lastBquoteLen   int
+	plainBs         int
+	lastBsNewl      bool
 	rxOpenParens    int
 	wordCont        bool
 	accComs         []Comment
@@ -266,14 +271,17 @@ type parserMark struct {
 	unsepEnds       bool
 	lineCom         Pos
 	arithmText      arithmTextState
+	aliasTexts      []aliasText
+	aliasEnd        int64
+	inserted        int
 }
 
 // mark returns the current state for [Parser.rewind]. It must be followed by
 // a call to [Parser.unmark], up to which all input is kept.
 func (p *Parser) mark() *parserMark {
 	if p.marks == 0 {
-		p.kept = p.kept[:0]
-		p.keepFrom = min(p.bsp, uint(len(p.bs)))
+		p.inserted = p.inserted[:0]
+		p.markFrom = p.offs + int64(p.bsp-min(p.bsp, uint(p.w))) // including [Parser.r]
 	}
 	p.marks++
 	return &parserMark{
@@ -284,22 +292,16 @@ func (p *Parser) mark() *parserMark {
 		buriedHdocs: p.buriedHdocs, heredocs: slices.Clone(p.heredocs),
 		hdocStops: p.hdocStops, hdocClosePos: p.hdocClosePos,
 		openNodes: p.openNodes, openBquotes: p.openBquotes,
-		openBquoteDbls: p.openBquoteDbls, lastBquoteEsc: p.lastBquoteEsc,
+		bquoteDbls: p.bquoteDbls, lastBquoteEsc: p.lastBquoteEsc,
+		lastBquoteLen: p.lastBquoteLen, plainBs: p.plainBs, lastBsNewl: p.lastBsNewl,
 		rxOpenParens: p.rxOpenParens, wordCont: p.wordCont,
 		accComs: slices.Clone(p.accComs), stops: p.stops,
 		unsepEnds: p.unsepEnds, lineCom: p.lineCom, arithmText: p.arithmText,
+		aliasTexts: slices.Clone(p.aliasTexts), aliasEnd: p.aliasEnd, inserted: len(p.inserted),
 	}
 }
 
 func (p *Parser) unmark() { p.marks-- }
-
-// keep saves the input which [Parser.fill] is about to drop, if needed.
-func (p *Parser) keep() {
-	if p.marks > 0 {
-		p.kept = append(p.kept, p.bs[p.keepFrom:p.bsp]...)
-		p.keepFrom = 0
-	}
-}
 
 // rewind returns to an earlier state, clearing any syntax error.
 // It returns false after any other error, such as failing to read.
@@ -311,18 +313,8 @@ func (p *Parser) rewind(m *parserMark) bool {
 			return false
 		}
 	}
-	if m.offs != p.offs {
-		// The buffer has moved on, so put what came before it back.
-		// The kept input starts at the outermost mark.
-		all := append(p.kept[:len(p.kept):len(p.kept)], p.bs[p.keepFrom:]...)
-		start := p.offs + int64(p.keepFrom) - int64(len(p.kept))
-		n := m.offs + int64(m.bsp) - start
-		p.kept = p.kept[:n]
-		p.bs, p.keepFrom = all[n:], 0
-		p.offs, p.bsp = m.offs+int64(m.bsp), 0
-	} else {
-		p.bsp = m.bsp
-	}
+	p.removeInserted(m)
+	p.bsp = uint(m.offs + int64(m.bsp) - p.offs)
 	p.err = nil
 	p.r, p.w, p.line, p.col = m.r, m.w, m.line, m.col
 	p.spaced, p.tok, p.val, p.pos = m.spaced, m.tok, m.val, m.pos
@@ -331,10 +323,11 @@ func (p *Parser) rewind(m *parserMark) bool {
 	p.buriedHdocs, p.heredocs = m.buriedHdocs, slices.Clone(m.heredocs)
 	p.hdocStops, p.hdocClosePos = m.hdocStops, m.hdocClosePos
 	p.openNodes, p.openBquotes = m.openNodes, m.openBquotes
-	p.openBquoteDbls, p.lastBquoteEsc = m.openBquoteDbls, m.lastBquoteEsc
+	p.bquoteDbls, p.lastBquoteEsc = m.bquoteDbls, m.lastBquoteEsc
+	p.lastBquoteLen, p.plainBs, p.lastBsNewl = m.lastBquoteLen, m.plainBs, m.lastBsNewl
 	p.rxOpenParens, p.wordCont = m.rxOpenParens, m.wordCont
 	p.accComs, p.stops = slices.Clone(m.accComs), m.stops
 	p.unsepEnds, p.lineCom, p.arithmText = m.unsepEnds, m.lineCom, m.arithmText
-	p.litBs = nil
+	p.inLit, p.litCopy = false, false
 	return true
 }

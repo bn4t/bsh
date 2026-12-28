@@ -11,13 +11,20 @@ import (
 	"io/fs"
 	"regexp"
 	"strings"
+	"sync"
 )
 
+// The expressions are compiled when first used, to not slow down every start of
+// the shell.
 var (
-	shebangRe = regexp.MustCompile(`^#![ \t]*/(?:usr/)?bin/` +
-		`(?:env[ \t]+(?:(?:-S|--split-string=)[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*)?)?` +
-		`(sh|dash|bash|mksh|bats|zsh)(?:\s|$)`)
-	extRe = regexp.MustCompile(`\.(sh|bash|mksh|bats|zsh)$`)
+	shebangRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`^#![ \t]*/(?:usr/)?bin/` +
+			`(?:env[ \t]+(?:(?:-S|--split-string=)[ \t]*(?:[A-Za-z_]\w*=\S*[ \t]+)*)?)?` +
+			`(sh|dash|bash|mksh|bats|zsh)(?:\s|$)`)
+	})
+	extRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\.(sh|bash|mksh|bats|zsh)$`)
+	})
 )
 
 // TODO(v4): remove HasShebang in favor of Shebang.
@@ -34,7 +41,7 @@ func HasShebang(bs []byte) bool {
 // For instance, it returns "sh" for "#!/bin/sh",
 // and "bash" for "#!/usr/bin/env bash" or "#!/usr/bin/env -S FOO=bar bash -e".
 func Shebang(bs []byte) string {
-	m := shebangRe.FindSubmatch(bs)
+	m := shebangRe().FindSubmatch(bs)
 	if m == nil {
 		return ""
 	}
@@ -78,7 +85,7 @@ func CouldBeScript2(entry fs.DirEntry) ScriptConfidence {
 		return ConfNotScript // '.' prefix (hidden file)
 	case !entry.Type().IsRegular():
 		return ConfNotScript // dir, symlink, named pipes, etc
-	case extRe.MatchString(name):
+	case extRe().MatchString(name):
 		return ConfIsScript // shell extension
 	case strings.IndexByte(name, '.') > 0:
 		return ConfNotScript // non-shell extension

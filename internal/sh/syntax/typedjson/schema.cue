@@ -281,6 +281,7 @@ _node: {
 	Backquotes?: bool
 	TempFile?:   bool
 	ReplyVar?:   bool
+	Aliased?:    bool
 }
 
 #ParamExp: {
@@ -463,6 +464,7 @@ _node: {
 #ArrayElem: {
 	_node
 	Type?:     "ArrayElem"
+	Append?:   bool
 	Index?:    #ArithmExpr
 	Value?:    #Word
 	Comments?: [...#Comment]

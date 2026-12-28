@@ -1,7 +1,8 @@
 package interp
 
 import (
-	"context"
+	"hash/maphash"
+	"strings"
 
 	"github.com/bn4t/bsh/internal/sh/expand"
 	"github.com/bn4t/bsh/internal/sh/internal"
@@ -11,7 +12,7 @@ import (
 // quickLocal runs a command like local x=$1 y=z, declaring new variables, as
 // most functions start with one. It reports false, having done nothing, for
 // others, which [Runner.otherCmd] runs. Both must behave the same.
-func (r *Runner) quickLocal(ctx context.Context, cm *syntax.DeclClause) bool {
+func (r *Runner) quickLocal(cm *syntax.DeclClause) bool {
 	if cm.Variant.Value != "local" || !r.inFunc || len(cm.Assigns) > 0 || len(cm.Args) == 0 || r.writeEnv.kind != scopeFunc {
 		return false
 	}
@@ -32,28 +33,68 @@ func (r *Runner) quickLocal(ctx context.Context, cm *syntax.DeclClause) bool {
 			}
 		}
 	}
+	// Like in Bash, all values are expanded before any is assigned.
+	var buf [4]string
+	values := buf[:0]
 	for _, as := range cm.Args {
-		if r.stop(ctx) {
-			return true
-		}
-		name := as.Name.Value
-		vr := expand.Variable{Set: true, Exported: r.lookupVar(name).Exported, Kind: expand.String}
 		exiting := r.exit.exiting
-		vr.Str = r.assignWord(as.Value)
+		val := r.assignWord(as.Value)
 		if r.exit.exiting && !exiting {
 			r.exit.code = 1
-			continue
+			return true
 		}
-		if len(vr.Str) > internal.MaxExpandSize {
-			r.expandErr(internal.Fatalf("%s: value would exceed %d bytes", name, internal.MaxExpandSize))
+		if len(val) > internal.MaxExpandSize {
+			r.expandErr(internal.Fatalf("%s: value would exceed %d bytes", as.Name.Value, internal.MaxExpandSize))
 			r.exit.code = 1
-			continue
+			return true
 		}
+		values = append(values, val)
+	}
+	for i, as := range cm.Args {
+		name := as.Name.Value
+		vr := expand.Variable{Set: true, Exported: r.lookupVar(name).Exported, Kind: expand.String, Str: values[i]}
 		if r.varErr(r.setVarIn(name, vr, declLocal)) != nil {
 			r.exit.code = 1
 		}
 	}
 	return true
+}
+
+// evalCache holds the code which eval and aliases ran recently, as loops tend
+// to run the same few commands over and over.
+type evalCache struct {
+	parser  *syntax.Parser
+	entries [32]evalEntry // by hash of src
+}
+
+type evalEntry struct {
+	src  string
+	line uint
+	file *syntax.File
+}
+
+// maxEvalCached is the size of code up to which it is kept.
+const maxEvalCached = 4096
+
+var evalSeed = maphash.MakeSeed()
+
+// parseCode parses code given as a string. Like in bash, its lines count from
+// the current one.
+func (r *Runner) parseCode(src string) (*syntax.File, error) {
+	if r.evals == nil {
+		r.evals = &evalCache{parser: newParser()}
+	}
+	c := r.evals
+	entry := &c.entries[maphash.String(evalSeed, src)%uint64(len(c.entries))]
+	if entry.file != nil && entry.src == src && entry.line == r.line {
+		return entry.file, nil
+	}
+	syntax.StartLine(r.line)(c.parser)
+	file, err := c.parser.Parse(strings.NewReader(src), "")
+	if err == nil && len(src) <= maxEvalCached {
+		*entry = evalEntry{src: src, line: r.line, file: file}
+	}
+	return file, err
 }
 
 // quickBuiltin runs a few builtins which loops tend to call the most, as
@@ -79,54 +120,33 @@ func (r *Runner) quickBuiltin(name string, args []string) (code uint8, ok bool) 
 		args = args[:len(args)-1]
 		fallthrough
 	case "test":
-		res, ok := quickTest(args)
+		res, ok := r.quickTest(args)
 		if res {
 			return 0, ok
 		}
 		return 1, ok
 	case "echo":
-		if len(args) > 0 && len(args[0]) > 0 && args[0][0] == '-' {
-			return 0, false // may be a flag
-		}
-		r.echo(args, true)
+		r.echo(args)
 		return 0, true
 	}
 	return 0, false
 }
 
-// echo writes arguments with a single call, so that other output can't end
-// up in the middle.
-func (r *Runner) echo(args []string, newline bool) {
-	size := len(args)
-	for _, arg := range args {
-		size += len(arg)
-	}
-	buf := make([]byte, 0, size+1)
-	for i, arg := range args {
-		if i > 0 {
-			buf = append(buf, ' ')
-		}
-		buf = append(buf, arg...)
-	}
-	if newline {
-		buf = append(buf, '\n')
-	}
-	if len(buf) > 0 {
-		_, err := r.stdout.Write(buf)
-		r.checkPipe(err)
-	}
-}
-
-// quickTest decides comparisons and string checks like [ "$x" = y ],
-// reporting false as ok for all other tests, including invalid ones.
-func quickTest(args []string) (res, ok bool) {
+// quickTest decides the most common tests like [ "$x" = y ] and [ -f x ],
+// reporting false as ok for all others, including invalid ones.
+func (r *Runner) quickTest(args []string) (res, ok bool) {
 	switch len(args) {
+	case 1:
+		return args[0] != "", true
 	case 2:
-		switch args[0] {
-		case "-n":
+		switch op := testUnaryOp(args[0]); op {
+		case syntax.TsNempStr:
 			return args[1] != "", true
-		case "-z":
+		case syntax.TsEmpStr:
 			return args[1] == "", true
+		case illegalTok, syntax.TsParen, syntax.TsNot, syntax.TsFdTerm, syntax.TsOptSet, syntax.TsVarSet, syntax.TsRefVar:
+		default:
+			return r.quickFileTest(op, args[1])
 		}
 	case 3:
 		x, y := args[0], args[2]
@@ -137,26 +157,16 @@ func quickTest(args []string) (res, ok bool) {
 		case syntax.TsNoMatch:
 			return x != y, true
 		case syntax.TsEql, syntax.TsNeq, syntax.TsLeq, syntax.TsGeq, syntax.TsLss, syntax.TsGtr:
-		default:
-			return false, false
-		}
-		if !classicInt(x) || !classicInt(y) {
-			return false, false
-		}
-		m, n := atoi(x), atoi(y)
-		switch op {
-		case syntax.TsEql:
-			return m == n, true
-		case syntax.TsNeq:
-			return m != n, true
-		case syntax.TsLeq:
-			return m <= n, true
-		case syntax.TsGeq:
-			return m >= n, true
-		case syntax.TsLss:
-			return m < n, true
-		case syntax.TsGtr:
-			return m > n, true
+			m, ok := testInt(x)
+			n, ok2 := testInt(y)
+			if ok && ok2 {
+				return compareInts(op, m, n), true
+			}
+		case illegalTok:
+			if x == "!" && args[1] != "(" && args[1] != "!" {
+				res, ok := r.quickTest(args[1:])
+				return !res, ok
+			}
 		}
 	}
 	return false, false

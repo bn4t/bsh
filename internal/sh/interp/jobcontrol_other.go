@@ -10,7 +10,6 @@ import (
 	"errors"
 	"os"
 	"syscall"
-	"time"
 )
 
 var (
@@ -20,11 +19,13 @@ var (
 
 const stopStatus = 148
 
-type jobControl struct{}
+type jobControl struct{ script bool }
 
 func newJobControl(*os.File) (*jobControl, error) {
 	return nil, errors.New("job control is not supported on this platform")
 }
+
+func newScriptJobControl() *jobControl { return nil }
 
 func (jc *jobControl) newGroup(bool) *jobGroup { return nil }
 func (jc *jobControl) reclaim()                {}
@@ -47,10 +48,6 @@ func (g *jobGroup) status() uint8               { return 0 }
 func (g *jobGroup) stoppedInForeground() bool   { return false }
 func (g *jobGroup) changedCh() <-chan struct{}  { return nil }
 func (g *jobGroup) hasPgid() bool               { return false }
-
-func runJobProcess(context.Context, *jobGroup, HandlerContext, time.Duration, string, []string) error {
-	return errors.New("job control is not supported on this platform")
-}
 
 func signalByName(string) (syscall.Signal, bool) { return 0, false }
 func signalName(sig syscall.Signal) string       { return "" }

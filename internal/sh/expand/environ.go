@@ -152,17 +152,17 @@ func (v Variable) Flags() string {
 	if v.Integer {
 		flags = append(flags, 'i')
 	}
-	if v.Lower {
-		flags = append(flags, 'l')
-	}
 	if v.ReadOnly {
 		flags = append(flags, 'r')
 	}
-	if v.Upper {
-		flags = append(flags, 'u')
-	}
 	if v.Exported {
 		flags = append(flags, 'x')
+	}
+	if v.Lower {
+		flags = append(flags, 'l')
+	}
+	if v.Upper {
+		flags = append(flags, 'u')
 	}
 	return string(flags)
 }
@@ -303,6 +303,13 @@ func listEnviron_(caseInsensitive bool, pairs ...string) Environ {
 	}
 	env.pairs = list
 	return env
+}
+
+// Frozen reports whether an environment is known to never change, so that any
+// number of goroutines can use it.
+func Frozen(env Environ) bool {
+	_, ok := env.(listEnviron)
+	return ok
 }
 
 // listEnviron is a sorted list of "name=value" strings.

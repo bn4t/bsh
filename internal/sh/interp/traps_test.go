@@ -27,6 +27,7 @@ func TestSignalTraps(t *testing.T) {
 		{"trap 'echo usr1' USR1; sleep 5 & p=$!; (sleep 0.1; kill -USR1 $$) & wait $p; echo wait=$?; kill $p; trap - USR1", fmt.Sprintf("usr1\nwait=%d\n", 128+syscall.SIGUSR1)},
 		{"trap '' INT; kill -INT $$; echo survived; trap - INT", "survived\n"},
 		{"trap 'echo hup' HUP; trap -p HUP; kill -HUP $$; trap - HUP; trap -p HUP", "trap -- 'echo hup' SIGHUP\nhup\n"},
+		{"for i in 1 2; do trap \"echo t$i\" USR1 USR2; kill -USR1 $$; kill -USR2 $$; trap '' USR2; kill -USR2 $$; trap - USR2; done; trap 'echo b' USR1; kill -USR1 $$; trap - USR1", "t1\nt1\nt2\nt2\nb\n"},
 	}
 	for _, tc := range tests {
 		file, err := syntax.NewParser().Parse(strings.NewReader(tc.in), "")

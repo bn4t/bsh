@@ -4,6 +4,7 @@
 package interp
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/bn4t/bsh/internal/sh/syntax"
@@ -11,186 +12,212 @@ import (
 
 const illegalTok = 0
 
-// maxTestNesting is how deeply test expressions may be nested,
-// such as via many "!" or "-a" arguments,
-// so that a long list of arguments cannot overflow the Go stack.
+// maxTestNesting is how deeply the arguments of test may be nested in
+// parentheses, so that a long list of them cannot overflow the Go stack.
 const maxTestNesting = 10_000
 
-type testParser struct {
-	eof bool
-	val string
-	rem []string
-
+// classicTest evaluates the arguments of test and [. Like in Bash, their
+// number decides what up to four arguments mean, so that operands which look
+// like operators work: [ "$1" = -n ] compares strings, and [ ! = ! ] is true.
+// Operators are all evaluated, even if the result of -a and -o is clear, as
+// are any errors.
+type classicTest struct {
+	r     *Runner
+	ctx   context.Context
+	args  []string
+	pos   int
 	depth int
+	err   string // the first error, which ends the test
 
-	err func(err error)
+	// quick is set to fail instead of running tests which need a context or
+	// may have effects.
+	quick bool
 }
 
-func (p *testParser) errf(format string, a ...any) {
-	p.err(fmt.Errorf(format, a...))
-}
-
-func (p *testParser) next() {
-	if p.eof || len(p.rem) == 0 {
-		p.eof = true
-		p.val = ""
-		return
+func (t *classicTest) fail(format string, a ...any) bool {
+	if t.err == "" {
+		t.err = fmt.Sprintf(format, a...)
 	}
-	p.val = p.rem[0]
-	p.rem = p.rem[1:]
+	t.pos = len(t.args)
+	return false
 }
 
-func (p *testParser) followWord(fval string) *syntax.Word {
-	if p.eof {
-		p.errf("%s must be followed by a word", fval)
-	}
-	w := expandedWord(p.val)
-	p.next()
-	return w
-}
-
-// posixTest decides test and [ with up to four arguments by their number,
-// as POSIX and bash do, so that operands which look like operators work:
-// [ "$1" = -n ] compares strings, and [ ! = ! ] is true. It reports false
-// when the general grammar should parse the arguments instead.
-func posixTest(args []string) (syntax.TestExpr, bool) {
-	not := func(x syntax.TestExpr, ok bool) (syntax.TestExpr, bool) {
-		if !ok {
-			return nil, false
-		}
-		return &syntax.UnaryTest{Op: syntax.TsNot, X: x}, true
-	}
+func (t *classicTest) eval() bool {
+	args := t.args
 	switch len(args) {
+	case 0:
+		return false
 	case 1:
-		return expandedWord(args[0]), true
+		return args[0] != ""
 	case 2:
-		if args[0] == "!" {
-			return not(expandedWord(args[1]), true)
-		}
-		if op := testUnaryOp(args[0]); op != illegalTok && op != syntax.TsParen {
-			return &syntax.UnaryTest{Op: op, X: expandedWord(args[1])}, true
-		}
+		return t.two(args)
 	case 3:
-		if op := testBinaryOp(args[1]); op != illegalTok {
-			return &syntax.BinaryTest{Op: op, X: expandedWord(args[0]), Y: expandedWord(args[2])}, true
-		}
-		if args[0] == "!" {
-			return not(posixTest(args[1:]))
-		}
-		if args[0] == "(" && args[2] == ")" {
-			return expandedWord(args[1]), true
-		}
+		return t.three(args)
 	case 4:
 		if args[0] == "!" {
-			return not(posixTest(args[1:]))
+			return !t.three(args[1:])
 		}
 		if args[0] == "(" && args[3] == ")" {
-			return posixTest(args[1:3])
+			return t.two(args[1:3])
 		}
 	}
-	return nil, false
+	res := t.or()
+	if t.pos < len(args) {
+		if arg := args[t.pos]; arg != "" && arg[0] == '-' {
+			return t.fail("syntax error: `%s' unexpected", arg)
+		}
+		return t.fail("too many arguments")
+	}
+	return res
+}
+
+func (t *classicTest) two(args []string) bool {
+	if args[0] == "!" {
+		return args[1] == ""
+	}
+	if op := testUnaryOp(args[0]); op != illegalTok && op != syntax.TsParen {
+		return t.unary(op, args[1])
+	}
+	return t.fail("%s: unary operator expected", args[0])
+}
+
+func (t *classicTest) three(args []string) bool {
+	switch op := testBinaryOp(args[1]); op {
+	case illegalTok:
+	case syntax.AndTest:
+		return args[0] != "" && args[2] != ""
+	case syntax.OrTest:
+		return args[0] != "" || args[2] != ""
+	default:
+		return t.binary(op, args[0], args[2])
+	}
+	if args[0] == "!" {
+		return !t.two(args[1:])
+	}
+	if args[0] == "(" && args[2] == ")" {
+		return args[1] != ""
+	}
+	return t.fail("%s: binary operator expected", args[1])
+}
+
+func (t *classicTest) unary(op syntax.UnTestOperator, arg string) bool {
+	if op == syntax.TsFdTerm {
+		if _, ok := testInt(arg); !ok {
+			return t.fail("%s: integer expected", arg)
+		}
+	}
+	if t.quick {
+		res, ok := t.r.quickUnTest(op, arg)
+		if !ok {
+			return t.fail("not supported")
+		}
+		return res
+	}
+	return t.r.unTest(t.ctx, op, arg)
+}
+
+func (t *classicTest) binary(op syntax.BinTestOperator, x, y string) bool {
+	switch op {
+	case syntax.TsNewer, syntax.TsOlder, syntax.TsDevIno:
+		if t.quick && !t.r.defaultFiles {
+			return t.fail("not supported")
+		}
+	}
+	if op < syntax.TsEql || op > syntax.TsGtr {
+		return t.r.binTest(t.ctx, op, x, y)
+	}
+	m, ok := testInt(x)
+	if !ok {
+		return t.fail("%s: integer expected", x)
+	}
+	n, ok := testInt(y)
+	if !ok {
+		return t.fail("%s: integer expected", y)
+	}
+	return compareInts(op, m, n)
+}
+
+// next returns the current argument if it is the given one, moving past it.
+func (t *classicTest) next(arg string) bool {
+	if t.pos < len(t.args) && t.args[t.pos] == arg {
+		t.pos++
+		return true
+	}
+	return false
+}
+
+func (t *classicTest) or() bool {
+	res := t.and()
+	for t.next("-o") {
+		res = t.and() || res
+	}
+	return res
+}
+
+func (t *classicTest) and() bool {
+	res := t.term()
+	for t.next("-a") {
+		res = t.term() && res
+	}
+	return res
+}
+
+func (t *classicTest) term() bool {
+	negated := false
+	for t.next("!") {
+		negated = !negated
+	}
+	rest := t.args[t.pos:]
+	if len(rest) == 0 {
+		return t.fail("argument expected")
+	}
+	res := false
+	if t.next("(") {
+		if t.depth++; t.depth > maxTestNesting {
+			return t.fail("nesting is deeper than %d levels", maxTestNesting)
+		}
+		res = t.or()
+		t.depth--
+		if !t.next(")") {
+			if t.pos < len(t.args) {
+				return t.fail("`)' expected, found %s", t.args[t.pos])
+			}
+			return t.fail("`)' expected")
+		}
+		return res != negated
+	}
+	if len(rest) >= 3 {
+		if op := testBinaryOp(rest[1]); op != illegalTok && op != syntax.AndTest && op != syntax.OrTest {
+			t.pos += 3
+			res = t.binary(op, rest[0], rest[2])
+			return res != negated
+		}
+	}
+	if len(rest) >= 2 {
+		if op := testUnaryOp(rest[0]); op == syntax.TsFdTerm && (rest[1] == "-a" || rest[1] == "-o") {
+			t.pos++
+			return t.unary(op, "1") != negated
+		} else if op != illegalTok {
+			t.pos += 2
+			res = t.unary(op, rest[1])
+			return res != negated
+		}
+	}
+	t.pos++
+	return (rest[0] != "") != negated
 }
 
 // expandedWord returns a word for an argument which was already expanded,
 // so that expanding it again keeps it as-is, including any backslashes.
 func expandedWord(s string) *syntax.Word {
-	return &syntax.Word{Parts: []syntax.WordPart{&syntax.SglQuoted{Value: s}}}
-}
-
-func (p *testParser) classicTest(fval string, pastAndOr bool) syntax.TestExpr {
-	p.depth++
-	defer func() { p.depth-- }()
-	if p.depth > maxTestNesting {
-		p.errf("nesting is deeper than %d levels", maxTestNesting)
-		// Stop parsing, ignoring any further errors caused by doing so.
-		p.eof, p.val, p.rem = true, "", nil
-		p.err = func(error) {}
-		return nil
-	}
-	if !pastAndOr {
-		// -o joins lists of -a, which binds tighter, from the left.
-		return p.classicAndOr(fval, "-o")
-	}
-	left := p.testExprBase(fval)
-	if left == nil || p.eof || p.val == ")" || p.val == "-a" || p.val == "-o" {
-		return left
-	}
-	opStr := p.val
-	op := testBinaryOp(p.val)
-	if op == illegalTok {
-		p.errf("not a valid test operator: %#q", p.val)
-	}
-	b := &syntax.BinaryTest{
-		Op: op,
-		X:  left,
-	}
-	p.next()
-	b.Y = p.followWord(opStr)
-	return b
-}
-
-// classicAndOr parses operands joined by opStr, "-o" or "-a".
-func (p *testParser) classicAndOr(fval, opStr string) syntax.TestExpr {
-	operand := func(fval string) syntax.TestExpr {
-		if opStr == "-o" {
-			return p.classicAndOr(fval, "-a")
-		}
-		return p.classicTest(fval, true)
-	}
-	left := operand(fval)
-	// Each link nests the tree one level deeper on the left.
-	oldDepth := p.depth
-	defer func() { p.depth = oldDepth }()
-	for left != nil && !p.eof && p.val == opStr {
-		if p.depth++; p.depth > maxTestNesting {
-			p.errf("nesting is deeper than %d levels", maxTestNesting)
-			p.eof, p.val, p.rem = true, "", nil
-			p.err = func(error) {}
-			return nil
-		}
-		b := &syntax.BinaryTest{Op: testBinaryOp(opStr), X: left}
-		p.next()
-		if b.Y = operand(opStr); b.Y == nil {
-			p.errf("%s must be followed by an expression", opStr)
-		}
-		left = b
-	}
-	return left
-}
-
-func (p *testParser) testExprBase(fval string) syntax.TestExpr {
-	if p.eof || p.val == ")" {
-		return nil
-	}
-	op := testUnaryOp(p.val)
-	switch op {
-	case syntax.TsNot:
-		u := &syntax.UnaryTest{Op: op}
-		p.next()
-		u.X = p.classicTest(op.String(), false)
-		return u
-	case syntax.TsParen:
-		pe := &syntax.ParenTest{}
-		p.next()
-		pe.X = p.classicTest(op.String(), false)
-		if p.val != ")" {
-			p.errf("reached %s without matching '(' with ')'", p.val)
-		}
-		p.next()
-		return pe
-	case illegalTok:
-		return p.followWord(fval)
-	default:
-		u := &syntax.UnaryTest{Op: op}
-		p.next()
-		if p.eof {
-			// make [ -e ] fall back to [ -n -e ], i.e. use
-			// the operator as an argument
-			return expandedWord(op.String())
-		}
-		u.X = p.followWord(op.String())
-		return u
-	}
+	w := &struct {
+		word  syntax.Word
+		part  syntax.SglQuoted
+		parts [1]syntax.WordPart
+	}{part: syntax.SglQuoted{Value: s}}
+	w.parts[0] = &w.part
+	w.word.Parts = w.parts[:]
+	return &w.word
 }
 
 // testUnaryOp is an exact copy of syntax's.

@@ -4,9 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
-	"path"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -22,20 +23,58 @@ import (
 type compSpec struct {
 	actions []string // command, file, directory, variable, ...
 	words   string   // -W
+	noWords bool     // -W with an empty list
 	fn      string   // -F
 	command string   // -C
 	prefix  string   // -P
 	suffix  string   // -S
 	filter  string   // -X
+	glob    string   // -G
 	opts    []string // -o
 }
 
 func (c *compSpec) has(opt string) bool { return slices.Contains(c.opts, opt) }
 
+// actionNames are the actions for -A which exist, in bash's order.
+var actionNames = []string{
+	"alias", "arrayvar", "binding", "builtin", "command", "directory",
+	"disabled", "enabled", "export", "file", "function", "group", "helptopic",
+	"hostname", "job", "keyword", "running", "service", "setopt", "shopt",
+	"signal", "stopped", "user", "variable",
+}
+
+var compOptions = []string{
+	"bashdefault", "default", "dirnames", "filenames", "fullquote", "noquote",
+	"nosort", "nospace", "plusdirs",
+}
+
+const (
+	compgenUsage = "compgen: usage: compgen [-V varname] [-abcdefgjksuv] [-o option] [-A action] [-G globpat] " +
+		"[-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [word]"
+	completeUsage = "complete: usage: complete [-abcdefgjksuv] [-pr] [-DEI] [-o option] [-A action] [-G globpat] " +
+		"[-W wordlist] [-F function] [-C command] [-X filterpat] [-P prefix] [-S suffix] [name ...]"
+	compoptUsage = "compopt: usage: compopt [-o|+o option] [-DEI] [name ...]"
+)
+
 var actionFlags = map[byte]string{
 	'a': "alias", 'b': "builtin", 'c': "command", 'd': "directory", 'e': "export",
 	'f': "file", 'g': "group", 'j': "job", 'k': "keyword", 's': "service",
 	'u': "user", 'v': "variable",
+}
+
+// badCompName is an error about an unknown action or option name, for which
+// no usage is shown.
+type badCompName string
+
+func (e badCompName) Error() string { return string(e) }
+
+// compUsageErr reports an error of parseCompSpec.
+func compUsageErr(hc interp.HandlerContext, name string, err error, usage string) error {
+	fmt.Fprintf(hc.Stderr, "%s: %v\n", name, err)
+	if _, ok := err.(badCompName); !ok {
+		fmt.Fprintln(hc.Stderr, usage)
+	}
+	return interp.ExitStatus(2)
 }
 
 // parseCompSpec parses the options shared by complete and compgen,
@@ -63,7 +102,7 @@ func parseCompSpec(args []string, extra string) (*compSpec, map[byte]bool, []str
 				flags[c] = true
 				continue
 			}
-			if strings.IndexByte("AWFCPSXo", c) < 0 {
+			if strings.IndexByte("AWFCPSXoG", c) < 0 {
 				return nil, nil, nil, fmt.Errorf("-%c: invalid option", c)
 			}
 			val := a[i+1:]
@@ -75,9 +114,12 @@ func parseCompSpec(args []string, extra string) (*compSpec, map[byte]bool, []str
 			}
 			switch c {
 			case 'A':
+				if !slices.Contains(actionNames, val) {
+					return nil, nil, nil, badCompName(val + ": invalid action name")
+				}
 				spec.actions = append(spec.actions, val)
 			case 'W':
-				spec.words = val
+				spec.words, spec.noWords = val, val == ""
 			case 'F':
 				spec.fn = val
 			case 'C':
@@ -88,7 +130,12 @@ func parseCompSpec(args []string, extra string) (*compSpec, map[byte]bool, []str
 				spec.suffix = val
 			case 'X':
 				spec.filter = val
+			case 'G':
+				spec.glob = val
 			case 'o':
+				if !slices.Contains(compOptions, val) {
+					return nil, nil, nil, badCompName(val + ": invalid option name")
+				}
 				spec.opts = append(spec.opts, val)
 			}
 			break
@@ -100,12 +147,17 @@ func parseCompSpec(args []string, extra string) (*compSpec, map[byte]bool, []str
 // generate produces the matches of a spec's actions, word list and filter
 // for word, like compgen. Functions and commands (-F, -C) are run by the
 // caller.
-func (sh *Shell) generate(spec *compSpec, word, dir string, env expand.Environ) []string {
+func (sh *Shell) generate(r *interp.Runner, spec *compSpec, word, dir string, env expand.Environ) []string {
 	var out []string
+	sorted := func(names []string) {
+		names = prefixed(names, word)
+		slices.Sort(names)
+		out = append(out, names...)
+	}
 	for _, act := range spec.actions {
 		switch act {
 		case "alias":
-			out = append(out, prefixed(sh.runner.Aliases(), word)...)
+			sorted(r.Aliases())
 		case "builtin":
 			out = append(out, prefixed(builtinNames, word)...)
 		case "keyword":
@@ -113,62 +165,100 @@ func (sh *Shell) generate(spec *compSpec, word, dir string, env expand.Environ) 
 			for k := range shellKeywords {
 				kws = append(kws, k)
 			}
-			out = append(out, prefixed(kws, word)...)
+			sorted(kws)
 		case "function":
 			var fns []string
-			for f := range sh.runner.Funcs {
+			for f := range r.Funcs {
 				fns = append(fns, f)
 			}
-			out = append(out, prefixed(fns, word)...)
+			sorted(fns)
 		case "command":
 			for _, c := range sh.completeCommands(word) {
 				out = append(out, c.Display)
 			}
 		case "file", "directory":
 			out = append(out, globFiles(word, dir, act == "directory")...)
-		case "variable", "export":
+		case "variable", "export", "arrayvar":
+			vars := map[string]bool{} // as Each may tell of the same name again
 			env.Each(func(name string, vr expand.Variable) bool {
-				if vr.IsSet() && strings.HasPrefix(name, word) && (act == "variable" || vr.Exported) {
-					out = append(out, name)
+				if strings.HasPrefix(name, word) && syntax.ValidName(name) {
+					vars[name] = vr.IsSet() && (act == "variable" || act == "export" && vr.Exported ||
+						act == "arrayvar" && (vr.Kind == expand.Indexed || vr.Kind == expand.Associative))
 				}
 				return true
 			})
+			maps.DeleteFunc(vars, func(_ string, ok bool) bool { return !ok })
+			sorted(slices.Collect(maps.Keys(vars)))
+		case "enabled":
+			enabled, _, _ := r.Builtins()
+			sorted(enabled)
+		case "disabled":
+			_, disabled, _ := r.Builtins()
+			sorted(disabled)
+		case "helptopic":
+			_, _, topics := r.Builtins()
+			sorted(topics)
+		case "setopt":
+			set, _ := interp.Options()
+			sorted(set)
+		case "group":
+			out = append(out, prefixed(firstFields("/etc/group", ":"), word)...)
+		case "service":
+			sorted(slices.Compact(firstFields("/etc/services", " \t")))
 		case "job":
 			for _, j := range sh.runner.Jobs() {
 				out = append(out, prefixed([]string{strings.Fields(j.Text + " x")[0]}, word)...)
 			}
 		case "user":
-			out = append(out, prefixed(userNames(), word)...)
+			out = append(out, prefixed(firstFields("/etc/passwd", ":"), word)...)
 		case "hostname":
+			out = append(out, prefixed(etcHosts(), word)...)
 			out = append(out, prefixed(sshHosts(), word)...)
 		case "signal":
-			var sigs []string
-			for _, s := range signalNames {
-				sigs = append(sigs, "SIG"+s)
-			}
-			out = append(out, prefixed(sigs, word)...)
+			out = append(out, prefixed(interp.Signals(), word)...)
 		case "shopt":
-			out = append(out, prefixed(shoptNames, word)...)
+			_, shopt := interp.Options()
+			sorted(shopt)
 		}
 	}
+	if spec.glob != "" {
+		out = append(out, prefixed(r.Glob(spec.glob), word)...)
+	}
 	if spec.words != "" {
-		out = append(out, prefixed(strings.Fields(spec.words), word)...)
+		out = append(out, r.WordList(spec.words, word)...)
 	}
 	return out
 }
 
 // finish applies -X, -P and -S.
-func (spec *compSpec) finish(matches []string, word string) []string {
+func (spec *compSpec) finish(r *interp.Runner, matches []string, word string) []string {
 	if spec.filter != "" {
 		pat, negate := spec.filter, false
 		if strings.HasPrefix(pat, "!") {
 			pat, negate = pat[1:], true
 		}
-		pat = strings.ReplaceAll(pat, "&", word)
+		// & stands for the word, unless it is escaped.
+		var sb strings.Builder
+		for i := 0; i < len(pat); i++ {
+			switch {
+			case pat[i] == '&':
+				sb.WriteString(word)
+				continue
+			case pat[i] == '\\' && i+1 < len(pat):
+				if pat[i+1] != '&' {
+					sb.WriteByte('\\')
+				}
+				i++
+			}
+			sb.WriteByte(pat[i])
+		}
+		match := r.Matcher(sb.String())
 		matches = slices.DeleteFunc(matches, func(m string) bool {
-			ok, _ := path.Match(pat, m)
-			return ok != negate // -X removes matches; !pat keeps only them
+			return match(m) != negate // -X removes matches; !pat keeps only them
 		})
+	}
+	if spec.prefix == "" && spec.suffix == "" {
+		return matches
 	}
 	for i, m := range matches {
 		matches[i] = spec.prefix + m + spec.suffix
@@ -203,12 +293,21 @@ func globFiles(word, dir string, dirsOnly bool) []string {
 		return nil
 	}
 	var out []string
+	if strings.HasPrefix("..", filePrefix) && filePrefix != "" {
+		if filePrefix == "." {
+			out = append(out, dirPart+".")
+		}
+		out = append(out, dirPart+"..")
+	}
 	for _, e := range entries {
 		name := e.Name()
-		if !strings.HasPrefix(name, filePrefix) || (strings.HasPrefix(name, ".") && !strings.HasPrefix(filePrefix, ".")) {
+		if !strings.HasPrefix(name, filePrefix) {
 			continue
 		}
-		if dirsOnly {
+		if dirsOnly && !e.IsDir() {
+			if e.Type()&os.ModeSymlink == 0 {
+				continue
+			}
 			fi, err := os.Stat(filepath.Join(listDir, name))
 			if err != nil || !fi.IsDir() {
 				continue
@@ -219,15 +318,32 @@ func globFiles(word, dir string, dirsOnly bool) []string {
 	return out
 }
 
-func userNames() []string {
-	data, err := os.ReadFile("/etc/passwd")
+// firstFields returns what comes before a separator in each line of a file.
+func firstFields(file, seps string) []string {
+	data, err := os.ReadFile(file)
 	if err != nil {
 		return nil
 	}
 	var out []string
 	for line := range strings.Lines(string(data)) {
-		if name, _, ok := strings.Cut(line, ":"); ok && !strings.HasPrefix(name, "#") {
-			out = append(out, name)
+		if i := strings.IndexAny(line, seps); i > 0 && line[0] != '#' {
+			out = append(out, line[:i])
+		}
+	}
+	return out
+}
+
+// etcHosts returns the names in /etc/hosts.
+func etcHosts() []string {
+	data, err := os.ReadFile("/etc/hosts")
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for line := range strings.Lines(string(data)) {
+		line, _, _ = strings.Cut(line, "#")
+		if fields := strings.Fields(line); len(fields) > 1 {
+			out = append(out, fields[1:]...)
 		}
 	}
 	return out
@@ -236,25 +352,78 @@ func userNames() []string {
 // compgenHandler implements bash's compgen builtin.
 func (sh *Shell) compgenHandler(ctx context.Context, args []string) error {
 	hc := errorsCtx(ctx)
-	spec, _, rest, err := parseCompSpec(args[1:], "")
+	r := hc.Runner()
+	args = args[1:]
+	target := ""
+	if len(args) > 1 && args[0] == "-V" {
+		target, args = args[1], args[2:]
+	}
+	spec, _, rest, err := parseCompSpec(args, "")
 	if err != nil {
-		fmt.Fprintf(hc.Stderr, "compgen: %v\n", err)
-		return interp.ExitStatus(2)
+		return compUsageErr(hc, "compgen", err, compgenUsage)
 	}
 	word := ""
 	if len(rest) > 0 {
 		word = rest[0]
 	}
-	matches := sh.generate(spec, word, hc.Dir, hc.Env)
-	if spec.fn != "" || spec.command != "" {
-		fmt.Fprintln(hc.Stderr, "compgen: warning: -F and -C may not work as you expect")
+	if reflect.DeepEqual(spec, &compSpec{}) {
+		return nil // like bash, nothing to do
 	}
-	matches = spec.finish(matches, word)
+	matches := sh.generate(r, spec, word, hc.Dir, hc.Env)
+	if spec.fn != "" {
+		fmt.Fprintln(hc.Stderr, "compgen: warning: -F option may not work as you expect")
+		r.Unset("COMPREPLY")
+		if !r.CallFunc(ctx, spec.fn, "compgen", word, "") {
+			fmt.Fprintf(hc.Stderr, "compgen: function `%s' not found\n", spec.fn)
+		}
+		matches = append(matches, replies(r.Var("COMPREPLY"))...)
+		r.Unset("COMPREPLY")
+	}
+	if spec.command != "" {
+		fmt.Fprintln(hc.Stderr, "compgen: warning: -C option may not work as you expect")
+		matches = append(matches, runCompCommand(r, spec.command, "compgen", word, "")...)
+	}
+	matches = spec.finish(r, matches, word)
+	switch {
+	case spec.has("plusdirs"):
+		matches = append(matches, globFiles(word, hc.Dir, true)...)
+	case len(matches) > 0:
+	case spec.has("default"):
+		matches = globFiles(word, hc.Dir, false)
+	case spec.has("dirnames"):
+		matches = globFiles(word, hc.Dir, true)
+	}
+	if target != "" {
+		if r.SetArray(target, matches) != nil {
+			return interp.ExitStatus(1)
+		}
+	} else if len(matches) > 0 {
+		// All at once, as there can be thousands of them.
+		size := 0
+		for _, m := range matches {
+			size += len(m) + 1
+		}
+		buf := make([]byte, 0, size)
+		for _, m := range matches {
+			buf = append(append(buf, m...), '\n')
+		}
+		hc.Stdout.Write(buf)
+	}
 	if len(matches) == 0 {
 		return interp.ExitStatus(1)
 	}
-	for _, m := range matches {
-		fmt.Fprintln(hc.Stdout, m)
+	return nil
+}
+
+// replies returns the values of COMPREPLY.
+func replies(vr expand.Variable) []string {
+	switch vr.Kind {
+	case expand.Indexed:
+		return slices.Clone(vr.List)
+	case expand.String:
+		if vr.Str != "" {
+			return []string{vr.Str}
+		}
 	}
 	return nil
 }
@@ -271,6 +440,11 @@ func (sh *Shell) compopt(hc interp.HandlerContext, args []string) error {
 		case a == "-o" || a == "+o":
 			if len(args) < 2 {
 				fmt.Fprintf(hc.Stderr, "compopt: %s: option requires an argument\n", a)
+				fmt.Fprintln(hc.Stderr, compoptUsage)
+				return interp.ExitStatus(2)
+			}
+			if !slices.Contains(compOptions, args[1]) {
+				fmt.Fprintf(hc.Stderr, "compopt: %s: invalid option name\n", args[1])
 				return interp.ExitStatus(2)
 			}
 			if a == "-o" {
@@ -281,11 +455,14 @@ func (sh *Shell) compopt(hc interp.HandlerContext, args []string) error {
 			args = args[2:]
 			continue
 		case a == "-D" || a == "-E" || a == "-I":
-			// default, empty-line and initial-word specs aren't kept
+			names = append(names, a) // see [Shell.completeHandler]
 		case a == "--":
 			names = append(names, args[1:]...)
 			args = nil
 			continue
+		case len(a) > 1 && a[0] == '-':
+			fmt.Fprintf(hc.Stderr, "compopt: %s: invalid option\n%s\n", a, compoptUsage)
+			return interp.ExitStatus(2)
 		default:
 			names = append(names, a)
 		}
@@ -307,7 +484,24 @@ func (sh *Shell) compopt(hc interp.HandlerContext, args []string) error {
 		}
 		specs = append(specs, s)
 	}
-	for _, s := range specs {
+	for i, s := range specs {
+		if len(on)+len(off) == 0 {
+			// Without options, print which are on and off.
+			var b strings.Builder
+			b.WriteString("compopt")
+			for _, opt := range compOptions {
+				sign := " +o "
+				if s.has(opt) {
+					sign = " -o "
+				}
+				b.WriteString(sign + opt)
+			}
+			if len(names) > 0 {
+				b.WriteString(" " + quoteName(names[i]))
+			}
+			fmt.Fprintln(hc.Stdout, b.String())
+			continue
+		}
 		s.opts = slices.DeleteFunc(s.opts, func(o string) bool { return slices.Contains(off, o) })
 		s.opts = append(s.opts, on...)
 	}
@@ -323,9 +517,17 @@ func (sh *Shell) completeHandler(ctx context.Context, args []string) error {
 	}
 	spec, flags, names, err := parseCompSpec(args[1:], "prDEI")
 	if err != nil {
-		fmt.Fprintf(hc.Stderr, "%s: %v\n", name, err)
-		return interp.ExitStatus(2)
+		return compUsageErr(hc, name, err, completeUsage)
 	}
+	// The specs for an empty line and such are stored by their options. None
+	// but those for a command's name are used for completion.
+	var others []string
+	for _, c := range []byte("DEI") {
+		if flags[c] {
+			others = append(others, "-"+string(c))
+		}
+	}
+	names = append(others, names...)
 	if sh.compSpecs == nil {
 		sh.compSpecs = map[string]*compSpec{}
 	}
@@ -334,11 +536,22 @@ func (sh *Shell) completeHandler(ctx context.Context, args []string) error {
 		if len(names) == 0 {
 			clear(sh.compSpecs)
 		}
+		missing := false
 		for _, n := range names {
+			if sh.compSpecs[n] == nil {
+				fmt.Fprintf(hc.Stderr, "complete: %s: no completion specification\n", n)
+				missing = true
+			}
 			delete(sh.compSpecs, n)
 		}
+		if missing {
+			return interp.ExitStatus(1)
+		}
 		return nil
-	case flags['p'] || (len(names) == 0 && !flags['D'] && !flags['E'] && !flags['I']):
+	case len(names) == 0 && !flags['p'] && len(args) > 1:
+		fmt.Fprintln(hc.Stderr, completeUsage)
+		return interp.ExitStatus(2)
+	case flags['p'] || len(names) == 0:
 		list := names
 		if len(list) == 0 {
 			for n := range sh.compSpecs {
@@ -361,9 +574,6 @@ func (sh *Shell) completeHandler(ctx context.Context, args []string) error {
 		}
 		return nil
 	}
-	if flags['D'] || flags['E'] || flags['I'] {
-		return nil // default and empty-line specs aren't supported; accept them
-	}
 	for _, n := range names {
 		s := *spec
 		sh.compSpecs[n] = &s
@@ -379,21 +589,26 @@ func printSpec(w io.Writer, name string, s *compSpec) {
 	for _, o := range slices.Compact(opts) {
 		b.WriteString(" -o " + o)
 	}
-	for _, a := range s.actions {
-		short := ""
-		for c, name := range actionFlags {
-			if name == a {
-				short = "-" + string(c)
-			}
+	// Actions with a letter come first, both in bash's order.
+	for _, c := range []byte("abcdefgjksuv") {
+		if slices.Contains(s.actions, actionFlags[c]) {
+			b.WriteString(" -" + string(c))
 		}
-		if short != "" {
-			b.WriteString(" " + short)
-		} else {
+	}
+	for _, a := range actionNames {
+		hasFlag := false
+		for _, name := range actionFlags {
+			hasFlag = hasFlag || name == a
+		}
+		if !hasFlag && slices.Contains(s.actions, a) {
 			b.WriteString(" -A " + a)
 		}
 	}
 	q := singleQuote
-	if s.words != "" {
+	if s.glob != "" {
+		b.WriteString(" -G " + q(s.glob))
+	}
+	if s.words != "" || s.noWords {
 		b.WriteString(" -W " + q(s.words))
 	}
 	if s.prefix != "" {
@@ -411,7 +626,15 @@ func printSpec(w io.Writer, name string, s *compSpec) {
 	if s.fn != "" {
 		b.WriteString(" -F " + s.fn)
 	}
-	fmt.Fprintf(w, "%s %s\n", b.String(), name)
+	fmt.Fprintf(w, "%s %s\n", b.String(), quoteName(name))
+}
+
+// quoteName quotes a command's name if that is necessary.
+func quoteName(name string) string {
+	if expand.ShellQuote(name) != name {
+		return singleQuote(name)
+	}
+	return name
 }
 
 // singleQuote quotes s like bash's complete -p does.
@@ -441,14 +664,18 @@ func (sh *Shell) completeWithSpec(w wordAt, line string, cursor int) ([]editor.C
 	spec = &active
 	sh.activeSpec = spec
 	defer func() { sh.activeSpec = nil }()
-	matches := sh.generate(spec, w.text, sh.runner.Dir, sh.runner.Env)
+	matches := sh.generate(sh.runner, spec, w.text, sh.runner.Dir, sh.runner.Env)
 	if spec.fn != "" {
 		matches = append(matches, sh.callCompFunc(spec.fn, w, line, cursor)...)
 	}
 	if spec.command != "" {
-		matches = append(matches, sh.runCompCommand(spec.command, w)...)
+		prev := w.command
+		if len(w.args) > 0 {
+			prev = w.args[len(w.args)-1]
+		}
+		matches = append(matches, runCompCommand(sh.runner, spec.command, w.command, w.text, prev)...)
 	}
-	matches = spec.finish(matches, w.text)
+	matches = spec.finish(sh.runner, matches, w.text)
 	// Bash breaks words at = and : (COMP_WORDBREAKS) for readline, which
 	// replaces only the text after the last one, so completion functions
 	// reply relative to it: "high" for --level=h, "main" for HEAD:ma. bsh
@@ -531,40 +758,27 @@ func (sh *Shell) callCompFunc(fn string, w wordAt, line string, cursor int) []st
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = sh.runner.Run(ctx, file)
-	reply := sh.runner.Vars["COMPREPLY"]
-	var out []string
-	switch reply.Kind {
-	case expand.Indexed:
-		out = slices.Clone(reply.List)
-	case expand.String:
-		if reply.Str != "" {
-			out = []string{reply.Str}
-		}
-	}
+	out := replies(sh.runner.Vars["COMPREPLY"])
 	delete(sh.runner.Vars, "COMPREPLY")
 	delete(sh.runner.Vars, "__bsh_st")
 	return out
 }
 
 // runCompCommand runs a -C command, which prints one match per line.
-func (sh *Shell) runCompCommand(command string, w wordAt) []string {
-	prev := w.command
-	if len(w.args) > 0 {
-		prev = w.args[len(w.args)-1]
-	}
+func runCompCommand(runner *interp.Runner, command, name, word, prev string) []string {
 	q := expand.ShellQuote
-	src := fmt.Sprintf("%s %s %s %s 2>/dev/null </dev/null", command, q(w.command), q(w.text), q(prev))
+	src := fmt.Sprintf("%s %s %s %s 2>/dev/null </dev/null", command, q(name), q(word), q(prev))
 	file, err := syntax.NewParser().Parse(strings.NewReader(src), "")
 	if err != nil {
 		return nil
 	}
 	var out strings.Builder
-	r := sh.runner.Subshell()
+	r := runner.Subshell()
 	if err := interp.StdIO(nil, &out, io.Discard)(r); err != nil {
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = r.Run(ctx, file)
-	return strings.Fields(out.String())
+	return strings.FieldsFunc(out.String(), func(c rune) bool { return c == '\n' })
 }

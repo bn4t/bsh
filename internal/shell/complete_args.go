@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bn4t/bsh/internal/editor"
@@ -210,7 +211,9 @@ func (sh *Shell) gitAliases() []string {
 	return out
 }
 
-var makeTarget = regexp.MustCompile(`^([A-Za-z0-9_][A-Za-z0-9_.\-/]*)\s*:([^=]|$)`)
+var makeTarget = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^([A-Za-z0-9_][A-Za-z0-9_.\-/]*)\s*:([^=]|$)`)
+})
 
 // makeTargets lists the targets defined in the Makefile in dir.
 func makeTargets(dir string) []string {
@@ -228,7 +231,7 @@ func makeTargets(dir string) []string {
 	var targets []string
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
-		if m := makeTarget.FindStringSubmatch(sc.Text()); m != nil {
+		if m := makeTarget().FindStringSubmatch(sc.Text()); m != nil {
 			targets = append(targets, m[1])
 		}
 	}

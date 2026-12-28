@@ -4,8 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/bn4t/bsh/internal/sh/interp"
 )
@@ -325,7 +323,7 @@ func (sh *Shell) commandExists(name string) bool {
 		return false
 	}
 	if strings.Contains(name, "/") {
-		p := expandTilde(name)
+		p := sh.expandTilde(name)
 		if !filepath.IsAbs(p) {
 			p = filepath.Join(sh.runner.Dir, p)
 		}
@@ -358,7 +356,7 @@ func (sh *Shell) autocd(line string) (string, bool) {
 			return "", false
 		}
 	}
-	p := expandTilde(word)
+	p := sh.expandTilde(word)
 	if !filepath.IsAbs(p) {
 		p = filepath.Join(sh.runner.Dir, p)
 	}
@@ -368,93 +366,20 @@ func (sh *Shell) autocd(line string) (string, bool) {
 	return word, true
 }
 
+// expandTilde expands ~ to the home directory.
+func (sh *Shell) expandTilde(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		return sh.home() + p[1:]
+	}
+	return p
+}
+
 func expandTilde(p string) string {
 	if p == "~" || strings.HasPrefix(p, "~/") {
 		home, _ := os.UserHomeDir()
 		return home + p[1:]
 	}
 	return p
-}
-
-// commandCache caches the executables found in $PATH.
-type commandCache struct {
-	mu      sync.Mutex
-	path    string
-	built   time.Time
-	names   map[string]bool
-	sorted  []string
-	missing map[string]time.Time
-}
-
-func (c *commandCache) refresh(path string) {
-	if c.names != nil && c.path == path && time.Since(c.built) < time.Minute {
-		return
-	}
-	names := map[string]bool{}
-	for _, dir := range filepath.SplitList(path) {
-		if dir == "" {
-			dir = "."
-		}
-		entries, err := os.ReadDir(dir)
-		if err != nil {
-			continue
-		}
-		for _, e := range entries {
-			if names[e.Name()] {
-				continue
-			}
-			info, err := e.Info()
-			if err != nil {
-				continue
-			}
-			if info.Mode()&os.ModeSymlink != 0 {
-				if info, err = os.Stat(filepath.Join(dir, e.Name())); err != nil {
-					continue
-				}
-			}
-			if !info.IsDir() && info.Mode()&0o111 != 0 {
-				names[e.Name()] = true
-			}
-		}
-	}
-	c.path, c.built, c.names, c.sorted = path, time.Now(), names, nil
-	c.missing = map[string]time.Time{}
-}
-
-func (c *commandCache) has(path, name string) bool {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.refresh(path)
-	if c.names[name] {
-		return true
-	}
-	// A program may have been installed since the scan; check directly, but
-	// not on every keystroke.
-	if t, ok := c.missing[name]; ok && time.Since(t) < 5*time.Second {
-		return false
-	}
-	for _, dir := range filepath.SplitList(path) {
-		if fi, err := os.Stat(filepath.Join(dir, name)); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
-			c.names[name] = true
-			c.sorted = nil
-			return true
-		}
-	}
-	c.missing[name] = time.Now()
-	return false
-}
-
-// all returns every executable name in $PATH.
-func (c *commandCache) all(path string) []string {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.refresh(path)
-	if c.sorted == nil {
-		for n := range c.names {
-			c.sorted = append(c.sorted, n)
-		}
-	}
-	return c.sorted
 }
 
 // pathStyle underlines a word naming an existing file, like fish.

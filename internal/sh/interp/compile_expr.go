@@ -1,6 +1,7 @@
 package interp
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -51,6 +52,8 @@ func (x *intExpr) get(r *Runner) (int64, bool) {
 	}
 	return x.n, true
 }
+
+func (x *intExpr) constant() bool { return x.fn == nil && x.sym == nil }
 
 // varInt returns the value of a variable in an arithmetic expression.
 func (r *Runner) varInt(vr *namedVariable) (int64, bool) {
@@ -105,7 +108,13 @@ func boolInt(b bool) int64 {
 }
 
 // compiler compiles code for a single [Runner], as it refers to its symbols.
-type compiler struct{ r *Runner }
+type compiler struct {
+	r *Runner
+
+	effects     bool // see [compiler.withEffects]
+	usedEffects bool
+	inArithm    int // how deeply it is within an arithmetic expression
+}
 
 // varSymbol returns the symbol of a variable, or nil if getting or setting it
 // takes more than that.
@@ -116,9 +125,26 @@ func (c *compiler) varSymbol(name string) *symbol {
 	return c.r.syms.symbol(name)
 }
 
-// arithm compiles an arithmetic expression without any side effects.
-// It returns nil if it can't.
+// arithm compiles an arithmetic expression. It returns nil if it can't, or if
+// it has effects outside of [compiler.withEffects].
 func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
+	if c.effects && c.inArithm == 0 {
+		aliased, ok := c.effectsInOrder(expr)
+		if !ok {
+			return nil
+		}
+		if aliased != nil {
+			c.inArithm++
+			x := c.arithm(expr)
+			c.inArithm--
+			if x == nil {
+				return nil
+			}
+			return &intExpr{fn: unless(aliased, x.get)}
+		}
+	}
+	c.inArithm++
+	defer func() { c.inArithm-- }()
 	switch expr := expr.(type) {
 	case *syntax.Word:
 		return c.arithmWord(expr)
@@ -126,7 +152,7 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 		return c.arithm(expr.X)
 	case *syntax.UnaryArithm:
 		if expr.Op == syntax.Inc || expr.Op == syntax.Dec {
-			return nil
+			return c.nestedAssign(expr)
 		}
 		x := c.arithm(expr.X)
 		if x == nil {
@@ -143,6 +169,9 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 			return x
 		}
 	case *syntax.BinaryArithm:
+		if _, ok := assignOp(expr.Op); ok {
+			return c.nestedAssign(expr)
+		}
 		if expr.Op == syntax.TernQuest {
 			alt, ok := expr.Y.(*syntax.BinaryArithm)
 			if !ok {
@@ -154,6 +183,9 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 			}
 			if expand.ArithmExpands(alt) {
 				// Even what isn't evaluated must be valid.
+				if assigns(alt) {
+					return nil
+				}
 				return &intExpr{fn: func(r *Runner) (int64, bool) {
 					n, ok := cond.get(r)
 					a, ok2 := x.get(r)
@@ -180,6 +212,9 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 			return nil
 		}
 		if isAnd := expr.Op == syntax.AndArit; (isAnd || expr.Op == syntax.OrArit) && expand.ArithmExpands(expr.Y) {
+			if assigns(expr.Y) {
+				return nil
+			}
 			return &intExpr{fn: func(r *Runner) (int64, bool) {
 				m, ok := x.get(r)
 				n, ok2 := y.get(r)
@@ -207,6 +242,40 @@ func (c *compiler) arithm(expr syntax.ArithmExpr) *intExpr {
 	}
 	return nil
 }
+
+// nestedAssign compiles an assignment within an expression.
+func (c *compiler) nestedAssign(expr syntax.ArithmExpr) *intExpr {
+	if !c.effects {
+		return nil
+	}
+	fn, _ := c.assignExpr(expr, true)
+	if fn == nil {
+		return nil
+	}
+	c.usedEffects = true
+	return &intExpr{fn: fn}
+}
+
+// joinedNumber compiles an operand with several parts, like 10#$x or $a$b,
+// which must result in a number.
+func (c *compiler) joinedNumber(word *syntax.Word) *intExpr {
+	code := c.word(word, false)
+	if code == nil {
+		return nil
+	}
+	return &intExpr{fn: func(r *Runner) (int64, bool) {
+		base := len(r.codeBuf)
+		defer func() { r.cutCodeBuf(base) }()
+		if !code.add(r) {
+			return 0, false
+		}
+		return expand.ParseArithmNum(bytesString(r.codeBuf[base:]))
+	}}
+}
+
+// bytesString returns the bytes as a string without copying them, which is
+// only valid until they change.
+func bytesString(b []byte) string { return unsafe.String(unsafe.SliceData(b), len(b)) }
 
 // symConstInt is [binaryInt] for a variable and a constant, as most loops use
 // them, sparing them calls for either.
@@ -315,6 +384,22 @@ func binaryInt(op syntax.BinAritOperator, x, y *intExpr) intFunc {
 			m, ok := x.get(r)
 			n, ok2 := y.get(r)
 			return m * n, ok && ok2
+		}
+	case syntax.Pow:
+		return func(r *Runner) (int64, bool) {
+			m, ok := x.get(r)
+			n, ok2 := y.get(r)
+			if !ok || !ok2 {
+				return 0, false
+			}
+			return expand.BinArit(op, m, n)
+		}
+	case syntax.Comma:
+		return func(r *Runner) (int64, bool) {
+			if _, ok := x.get(r); !ok {
+				return 0, false
+			}
+			return y.get(r)
 		}
 	case syntax.Quo:
 		return func(r *Runner) (int64, bool) {
@@ -425,7 +510,7 @@ func binaryInt(op syntax.BinAritOperator, x, y *intExpr) intFunc {
 // arithmWord compiles an operand of an arithmetic expression.
 func (c *compiler) arithmWord(word *syntax.Word) *intExpr {
 	if len(word.Parts) != 1 {
-		return nil
+		return c.joinedNumber(word)
 	}
 	part := word.Parts[0]
 	if dq, ok := part.(*syntax.DblQuoted); ok && !dq.Dollar && len(dq.Parts) == 1 {
@@ -441,6 +526,15 @@ func (c *compiler) arithmWord(word *syntax.Word) *intExpr {
 		}
 		if n, ok := expand.ParseArithmNum(part.Value); ok {
 			return &intExpr{n: n}
+		}
+		if fn := specialVar(part.Value); fn != nil {
+			return &intExpr{fn: func(r *Runner) (int64, bool) {
+				str, ok := fn(r)
+				if !ok {
+					return 0, false
+				}
+				return strInt(str)
+			}}
 		}
 	case *syntax.ArithmExp:
 		if !part.Bracket && !part.Unsigned {
@@ -543,7 +637,8 @@ func (p *wordPart) add(r *Runner) bool {
 type wordCode struct {
 	parts  []wordPart
 	quoted bool // results in a field even if empty
-	params bool // "$@", without any parts
+	params bool // "$@", without any parts, or "${array[@]}"
+	array  *symbol
 }
 
 // str expands a word which is not subject to splitting.
@@ -596,7 +691,7 @@ func (w *wordCode) field(r *Runner) (str string, exists, ok bool) {
 	if str, ok = p.str(r); !ok || p.quoted {
 		return str, true, ok
 	}
-	return str, str != "", r.singleField(str)
+	return str, str != "" || w.quoted, r.singleField(str) // quoted by $x""
 }
 
 // addField is like [wordCode.field], but appends to r.codeBuf.
@@ -622,7 +717,7 @@ func (w *wordCode) addField(r *Runner) (exists, ok bool) {
 
 func (r *Runner) singleField(str string) bool {
 	ifs, ok := r.ifs()
-	return ok && expand.SingleField(str, ifs)
+	return ok && expand.SingleField(str, ifs, r.opts[optExtGlob])
 }
 
 func (r *Runner) ifs() (string, bool) {
@@ -637,19 +732,54 @@ func (r *Runner) ifs() (string, bool) {
 func (r *Runner) appendFields(fields []string, words []wordCode) ([]string, bool) {
 	for i := range words {
 		w := &words[i]
+		if w.array != nil {
+			vr := r.sym(w.array)
+			if vr.Kind != expand.Indexed {
+				return fields, false
+			}
+			fields = append(fields, vr.List...)
+			continue
+		}
 		if w.params {
 			fields = append(fields, r.Params...)
 			continue
 		}
-		str, exists, ok := w.field(r)
+		if len(w.parts) != 1 || w.parts[0].quoted || w.quoted {
+			str, exists, ok := w.field(r)
+			if !ok {
+				return fields, false
+			}
+			if exists {
+				fields = append(fields, str)
+			}
+			continue
+		}
+		str, ok := w.parts[0].str(r)
 		if !ok {
 			return fields, false
 		}
-		if exists {
+		if !r.singleField(str) {
+			if fields, ok = r.appendSplit(fields, str); !ok {
+				return fields, false
+			}
+		} else if str != "" {
 			fields = append(fields, str)
 		}
 	}
 	return fields, true
+}
+
+// appendSplit appends the fields of an unquoted expansion's value.
+func (r *Runner) appendSplit(fields []string, str string) ([]string, bool) {
+	ifs, ok := r.ifs()
+	if !ok || !expand.SingleField(str, "", r.opts[optExtGlob]) {
+		return fields, false // may have a pattern
+	}
+	split, ok := expand.ReadFieldsIFS(fields, str, ifs, -1)
+	if !ok || len(split) > internal.MaxExpandFields {
+		return fields, false
+	}
+	return split, true
 }
 
 // words compiles arguments, if it can compile all of them.
@@ -674,9 +804,15 @@ func (c *compiler) word(word *syntax.Word, field bool) *wordCode {
 	}
 	if field && len(word.Parts) == 1 {
 		if dq, ok := word.Parts[0].(*syntax.DblQuoted); ok && !dq.Dollar && len(dq.Parts) == 1 {
-			if pe, ok := dq.Parts[0].(*syntax.ParamExp); ok && expand.PlainParam(pe) && pe.Param.Value == "@" {
-				code.params = true
-				return code
+			if pe, ok := dq.Parts[0].(*syntax.ParamExp); ok {
+				if expand.PlainParam(pe) && pe.Param.Value == "@" {
+					code.params = true
+					return code
+				}
+				if code.array = c.wholeArray(pe); code.array != nil {
+					code.params = true
+					return code
+				}
 			}
 		}
 	}
@@ -684,8 +820,8 @@ func (c *compiler) word(word *syntax.Word, field bool) *wordCode {
 		switch part := part.(type) {
 		case *syntax.Lit:
 			if !expand.PlainLit(part.Value, field) {
-				if field || strings.Contains(part.Value, "~") {
-					return nil
+				if field && !(len(part.Value) == 2 && part.Value[0] == '\\') || strings.Contains(part.Value, "~") {
+					return nil // other than an escaped character like \<
 				}
 			}
 			code.lit(c.constant(part))
@@ -715,6 +851,19 @@ func (c *compiler) word(word *syntax.Word, field bool) *wordCode {
 	return code
 }
 
+// wholeArray returns the symbol of an array expanded like ${array[@]}, or nil
+// for any other expansion.
+func (c *compiler) wholeArray(pe *syntax.ParamExp) *symbol {
+	if word, ok := pe.Index.(*syntax.Word); !ok || word.Lit() != "@" {
+		return nil
+	}
+	plain := *pe
+	if plain.Index = nil; !expand.PlainParam(&plain) {
+		return nil
+	}
+	return c.varSymbol(pe.Param.Value)
+}
+
 // constant returns the value of a part without any expansions.
 func (c *compiler) constant(part syntax.WordPart) string {
 	return c.r.literal(&syntax.Word{Parts: []syntax.WordPart{part}})
@@ -741,17 +890,28 @@ func (w *wordCode) constStr() (string, bool) {
 	return w.parts[0].lit, w.parts[0].kind == partLit
 }
 
+// repeatable reports whether expanding the word once more has the same result
+// and no effects, as it only has literals, variables and parameters.
+func (w *wordCode) repeatable() bool {
+	return !slices.ContainsFunc(w.parts, func(p wordPart) bool { return p.kind == partInt || p.kind == partFunc })
+}
+
 // expansion compiles an expansion into a part of a word.
 func (c *compiler) expansion(code *wordCode, part syntax.WordPart, quoted bool) bool {
 	var p wordPart
 	switch part := part.(type) {
 	case *syntax.ParamExp:
+		if exp := part.Exp; !quoted && exp != nil && exp.Word != nil && len(exp.Word.Parts) > 0 {
+			if _, ok := exp.Word.Parts[0].(*syntax.DblQuoted); ok && usesOperand(exp.Op) {
+				return false // the result may have a quoted part
+			}
+		}
 		var ok bool
 		if p, ok = c.param(part); !ok {
 			return false
 		}
 	case *syntax.ArithmExp:
-		if part.Bracket || part.Unsigned {
+		if part.Unsigned {
 			return false
 		}
 		n := c.arithm(part.X)
@@ -800,40 +960,16 @@ func (c *compiler) param(pe *syntax.ParamExp) (wordPart, bool) {
 			if len(str) < 64 {
 				return int64(utf8.RuneCountInString(str)), ok
 			}
-			return int64(r.runeCount(str)), ok
+			return int64(r.chars.Count(str)), ok
 		}}}, true
 	case pe.Slice != nil:
 		return c.slice(pe.Slice, base)
 	case pe.Repl != nil:
 		return c.replace(pe.Repl, base)
 	case pe.Exp != nil:
-		return c.paramOp(pe.Exp, base)
+		return c.paramOp(pe, base)
 	}
 	return base, true
-}
-
-// runeCount counts characters, remembering the last string which only has
-// characters of a single byte, such as when a loop goes over each of them.
-func (r *Runner) runeCount(s string) int {
-	if r.ascii(s) {
-		return len(s)
-	}
-	return utf8.RuneCountInString(s)
-}
-
-func (r *Runner) ascii(s string) bool {
-	if len(s) == len(r.asciiStr) && (s == "" || unsafe.StringData(s) == unsafe.StringData(r.asciiStr)) {
-		return true
-	}
-	for i := range len(s) {
-		if s[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	if len(s) > 64 {
-		r.asciiStr = s
-	}
-	return true
 }
 
 // paramValue compiles the parameter of an expansion without its operators.
@@ -858,8 +994,33 @@ func (c *compiler) paramValue(pe *syntax.ParamExp, name string) (wordPart, bool)
 		n, err := strconv.Atoi(name)
 		return wordPart{kind: partParam, n: n}, err == nil
 	}
-	s := c.varSymbol(name)
-	return wordPart{kind: partSym, sym: s}, s != nil
+	if s := c.varSymbol(name); s != nil {
+		return wordPart{kind: partSym, sym: s}, true
+	}
+	fn := specialVar(name)
+	return wordPart{kind: partFunc, fn: fn}, fn != nil
+}
+
+// specialVar returns a function for a variable which the shell computes, or
+// nil if there is no such variable or it depends on more than the runner.
+func specialVar(name string) strFunc {
+	switch name {
+	case "RANDOM":
+		return func(r *Runner) (string, bool) {
+			if r.rand != nil {
+				// Once seeded, the interpreter must not use up
+				// another number of the sequence.
+				return "", false
+			}
+			return r.lookupVar(name).Str, true
+		}
+	case "SECONDS", "EPOCHSECONDS", "EPOCHREALTIME", "SRANDOM", "BASHPID", "PPID", "BASH_SUBSHELL", "$", "!", "-", "0":
+		return func(r *Runner) (string, bool) {
+			vr := r.lookupVar(name)
+			return vr.Str, vr.Kind == expand.String && vr.Set
+		}
+	}
+	return nil
 }
 
 // subscript is a compiled array subscript, which depends on the kind of array.
@@ -895,45 +1056,80 @@ func (sub *subscript) indexIn(r *Runner, vr *namedVariable) (int, bool) {
 	return int(n), true
 }
 
+// valueFunc returns a parameter's value and whether it is set.
+type valueFunc func(r *Runner) (str string, set, ok bool)
+
 // elem compiles an array element like ${a[i]}.
 func (c *compiler) elem(name string, index syntax.ArithmExpr) (wordPart, bool) {
+	value := c.elemValue(name, index)
+	return wordPart{kind: partFunc, fn: func(r *Runner) (string, bool) {
+		str, set, ok := value(r)
+		return str, ok && (set || !r.opts[optNoUnset])
+	}}, value != nil
+}
+
+func (c *compiler) elemValue(name string, index syntax.ArithmExpr) valueFunc {
 	s, sub := c.varSymbol(name), c.subscript(index)
 	if s == nil || sub.index == nil && sub.key == nil {
-		return wordPart{}, false
+		return nil
 	}
-	return wordPart{kind: partFunc, fn: func(r *Runner) (string, bool) {
+	return func(r *Runner) (str string, set, ok bool) {
 		vr := r.sym(s)
-		str, found := "", false
 		switch vr.Kind {
 		case expand.Indexed:
 			i, ok := sub.indexIn(r, vr)
 			if !ok {
-				return "", false
+				return "", false, false
 			}
 			if vr.Indexes == nil && i < len(vr.List) {
-				return vr.List[i], true
+				return vr.List[i], true, true
 			}
-			str, found = internal.IndexedElem(vr.List, vr.Indexes, i)
+			str, set = internal.IndexedElem(vr.List, vr.Indexes, i)
+			return str, set, true
 		case expand.Associative:
 			if sub.key == nil {
-				return "", false
+				return "", false, false
 			}
 			base := len(r.codeBuf)
-			ok := sub.key.add(r)
-			if ok {
+			if ok = sub.key.add(r); ok {
 				key := r.codeBuf[base:]
-				str, found = vr.Map[string(key)]
+				str, set = vr.Map[string(key)]
 				ok = len(key) > 0 // or else it is an error in arithmetic
 			}
 			r.cutCodeBuf(base)
-			if !ok {
-				return "", false
-			}
-		default:
-			return "", false
+			return str, set, ok
 		}
-		return str, found || !r.opts[optNoUnset]
-	}}, true
+		return "", false, false
+	}
+}
+
+// value compiles the parameter of an operator which has a use for ones that
+// aren't set, such as in ${x:-y}, given what [compiler.paramValue] returned.
+func (c *compiler) value(pe *syntax.ParamExp, base wordPart) valueFunc {
+	switch {
+	case pe.Index != nil:
+		return c.elemValue(pe.Param.Value, pe.Index)
+	case base.kind == partSym:
+		return func(r *Runner) (string, bool, bool) {
+			vr := r.sym(base.sym)
+			if !vr.Set && (vr.Kind == expand.String || vr.Kind == expand.Unknown) {
+				return "", false, true
+			}
+			str, ok := r.varStr(vr)
+			return str, true, ok
+		}
+	case base.kind == partParam:
+		return func(r *Runner) (string, bool, bool) {
+			if base.n <= len(r.Params) {
+				return r.Params[base.n-1], true, true
+			}
+			return "", false, true
+		}
+	}
+	return func(r *Runner) (string, bool, bool) {
+		str, ok := base.str(r)
+		return str, true, ok
+	}
 }
 
 // slice compiles the operator in ${x:1:2}.
@@ -951,68 +1147,73 @@ func (c *compiler) slice(slice *syntax.Slice, base wordPart) (wordPart, bool) {
 	}
 	return wordPart{kind: partFunc, fn: func(r *Runner) (string, bool) {
 		str, ok := base.str(r)
-		if !ok || !r.ascii(str) {
+		if !ok {
 			return "", false
 		}
+		start, size := 0, r.chars.Count(str)
 		if offset != nil {
 			n, ok := offset.get(r)
 			if !ok {
 				return "", false
 			}
-			str = str[expand.SlicePos(int(n), len(str)):]
+			start = expand.SlicePos(int(n), size)
 		}
+		end := size
 		if length != nil {
 			n, ok := length.get(r)
 			if !ok {
 				return "", false
 			}
-			if int(n) < -len(str) {
+			if int(n) < start-size {
 				return "", false // an error
 			}
-			str = str[:expand.SlicePos(int(n), len(str))]
+			end = start + expand.SlicePos(int(n), size-start)
 		}
-		return str, true
+		return r.chars.Slice(str, start, end), true
 	}}, true
 }
 
 // plainWord compiles the operand of an operator. Quotes and escapes in it may
 // have another meaning when the entire expansion is within quotes, so it only
-// supports a literal without any, or a single expansion like $x or "$x".
+// supports literals without any, and expansions, possibly all within quotes
+// like "$x".
 func (c *compiler) plainWord(word *syntax.Word) (code *wordCode, quoted bool) {
+	code = &wordCode{}
 	if word == nil {
-		return &wordCode{}, false
+		return code, false
 	}
-	if len(word.Parts) != 1 {
-		return nil, false
-	}
-	part := word.Parts[0]
-	if dq, ok := part.(*syntax.DblQuoted); ok && !dq.Dollar && len(dq.Parts) == 1 {
-		if _, ok := dq.Parts[0].(*syntax.Lit); ok {
-			return nil, false
+	parts := word.Parts
+	if len(parts) == 1 {
+		if dq, ok := parts[0].(*syntax.DblQuoted); ok && !dq.Dollar {
+			parts, quoted = dq.Parts, true
 		}
-		part, quoted = dq.Parts[0], true
 	}
-	switch part := part.(type) {
-	case *syntax.Lit:
-		if strings.ContainsAny(part.Value, "\\~'\"\x00") {
-			return nil, false
-		}
-		return &wordCode{parts: []wordPart{{kind: partLit, lit: part.Value}}}, false
-	case *syntax.ParamExp:
-		if pe := part; expand.PlainParam(pe) {
-			if p, ok := c.param(pe); ok {
-				return &wordCode{parts: []wordPart{p}}, quoted
+	for _, part := range parts {
+		switch part := part.(type) {
+		case *syntax.Lit:
+			if quoted || strings.ContainsAny(part.Value, "\\~'\"\x00") {
+				return nil, false
 			}
+			code.parts = append(code.parts, wordPart{kind: partLit, lit: part.Value})
+		case *syntax.ParamExp:
+			p, ok := c.param(part)
+			if !ok {
+				return nil, false
+			}
+			code.parts = append(code.parts, p)
+		default:
+			return nil, false
 		}
 	}
-	return nil, false
+	return code, quoted
 }
 
 // patternChars are those which may have a meaning in a pattern.
 const patternChars = "*?[]\\()|@!+"
 
 // paramOp compiles operators such as in ${x#y} and ${x:-y}.
-func (c *compiler) paramOp(exp *syntax.Expansion, base wordPart) (wordPart, bool) {
+func (c *compiler) paramOp(pe *syntax.ParamExp, base wordPart) (wordPart, bool) {
+	exp := pe.Exp
 	none := wordPart{}
 	part := func(fn strFunc) (wordPart, bool) { return wordPart{kind: partFunc, fn: fn}, true }
 	arg, quoted := c.plainWord(exp.Word)
@@ -1062,57 +1263,122 @@ func (c *compiler) paramOp(exp *syntax.Expansion, base wordPart) (wordPart, bool
 			}
 			return strings.TrimPrefix(str, pat), true
 		})
-	case syntax.DefaultUnsetOrNull, syntax.AlternateUnsetOrNull:
-		alternate := exp.Op == syntax.AlternateUnsetOrNull
+	case syntax.DefaultUnset, syntax.DefaultUnsetOrNull, syntax.AlternateUnset, syntax.AlternateUnsetOrNull:
+		if quoted {
+			return none, false // which isn't split, unlike the parameter
+		}
+		value := c.value(pe, base)
+		alternate := exp.Op == syntax.AlternateUnset || exp.Op == syntax.AlternateUnsetOrNull
+		orNull := exp.Op == syntax.DefaultUnsetOrNull || exp.Op == syntax.AlternateUnsetOrNull
 		return part(func(r *Runner) (string, bool) {
-			str, ok := base.str(r)
+			str, set, ok := value(r)
 			if !ok {
-				return "", false // such as when unset with nounset
+				return "", false
 			}
-			if (str == "") == alternate {
-				return str, true
+			if set = set && !(orNull && str == ""); set == alternate {
+				return arg.str(r)
 			}
-			return arg.str(r)
+			if alternate {
+				return "", true
+			}
+			return str, true
 		})
-	case syntax.UpperAll, syntax.LowerAll:
+	case syntax.UpperFirst, syntax.LowerFirst, syntax.UpperAll, syntax.LowerAll:
 		if exp.Word != nil {
 			return none, false
 		}
 		return part(func(r *Runner) (string, bool) {
 			str, ok := base.str(r)
-			if !ok || !r.ascii(str) {
+			if !ok || !r.chars.ASCII(str) {
 				return "", false
 			}
-			if exp.Op == syntax.UpperAll {
-				return strings.ToUpper(str), true
+			n := len(str)
+			if exp.Op == syntax.UpperFirst || exp.Op == syntax.LowerFirst {
+				n = min(n, 1)
 			}
-			return strings.ToLower(str), true
+			if exp.Op == syntax.UpperFirst || exp.Op == syntax.UpperAll {
+				return strings.ToUpper(str[:n]) + str[n:], true
+			}
+			return strings.ToLower(str[:n]) + str[n:], true
 		})
 	}
 	return none, false
 }
 
-// replace compiles the operator in ${x/y/z}, unless y is a pattern.
+// usesOperand reports whether an operator may result in its operand.
+func usesOperand(op syntax.ParExpOperator) bool {
+	switch op {
+	case syntax.DefaultUnset, syntax.DefaultUnsetOrNull, syntax.AlternateUnset, syntax.AlternateUnsetOrNull:
+		return true
+	}
+	return false
+}
+
+// replace compiles the operator in ${x/y/z}, unless y has expansions.
 func (c *compiler) replace(repl *syntax.Replace, base wordPart) (wordPart, bool) {
-	orig, _ := c.plainWord(repl.Orig)
-	lit, ok := orig.constStr()
-	with := c.word(repl.With, false)
-	if !ok || with == nil || lit == "" || strings.ContainsAny(lit, patternChars) || lit[0] == '#' || lit[0] == '%' {
+	if !noExpansions(repl.Orig) {
 		return wordPart{}, false
 	}
-	n := 1
-	if repl.All {
-		n = -1
+	rp, err := expand.NewReplacer(c.r.ecfg, repl)
+	if err != nil {
+		return wordPart{}, false
+	}
+	var parts []string // the replacement, unless it has expansions
+	var word *wordCode // otherwise
+	optsOf := func(r *Runner) [3]bool {
+		return [...]bool{r.opts[optExtGlob], r.opts[optNoCaseMatch], r.opts[optPatsubReplacement]}
+	}
+	opts := optsOf(c.r) // which both depend on
+	if noExpansions(repl.With) {
+		if parts, err = expand.Replacement(c.r.ecfg, repl.With); err != nil {
+			return wordPart{}, false
+		}
+	} else if word = c.word(repl.With, false); word == nil {
+		return wordPart{}, false
 	}
 	return wordPart{kind: partFunc, fn: func(r *Runner) (string, bool) {
 		str, ok := base.str(r)
-		if !ok {
+		if !ok || optsOf(r) != opts {
 			return "", false
 		}
-		val, ok := with.str(r)
-		if !ok || len(val) > len(lit) && len(str)/len(lit)*len(val) > internal.MaxExpandSize {
-			return "", false
+		if rp == nil {
+			return str, true // nothing to replace
 		}
-		return strings.Replace(str, lit, val, n), true
+		with := parts
+		if word != nil {
+			val, ok := word.str(r)
+			if !ok || strings.ContainsAny(val, `&\\`) {
+				return "", false // "&" stands for the match, unless it is quoted
+			}
+			with = []string{val}
+		}
+		res, err := rp.Replace(str, with)
+		// The pattern may match an empty string, but not an unset variable.
+		return res, err == nil && (str != "" || res == "")
 	}}, true
+}
+
+// noExpansions reports whether a word is without any expansions.
+func noExpansions(word *syntax.Word) bool {
+	if word == nil {
+		return true
+	}
+	for _, part := range word.Parts {
+		switch part := part.(type) {
+		case *syntax.Lit:
+			if strings.Contains(part.Value, "~") {
+				return false // maybe the home directory
+			}
+		case *syntax.SglQuoted:
+		case *syntax.DblQuoted:
+			for _, inner := range part.Parts {
+				if _, ok := inner.(*syntax.Lit); !ok {
+					return false
+				}
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }

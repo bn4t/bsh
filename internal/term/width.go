@@ -122,6 +122,31 @@ func Strip(s string) string {
 	return b.String()
 }
 
+func isControl(r rune) bool { return r < 0x20 || r >= 0x7f && r < 0xa0 }
+
+// Visible returns s with control characters shown like ^A, so that a file name
+// or the like can't do anything to the terminal, and with spaces for tabs.
+func Visible(s string) string {
+	if strings.IndexFunc(s, isControl) < 0 {
+		return s
+	}
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r == '\t':
+			b.WriteByte(' ')
+		case r < 0x20, r == 0x7f:
+			b.WriteByte('^')
+			b.WriteByte(byte(r) ^ 0x40)
+		case isControl(r):
+			b.WriteRune(utf8.RuneError)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 // Truncate shortens s to at most width cells, ending it with tail if it had
 // to be cut. Escape sequences are kept, and styles are reset after a cut.
 func Truncate(s string, width int, tail string) string {
@@ -159,29 +184,151 @@ func Wrap(s string, width int) string {
 	if width <= 0 {
 		return s
 	}
-	var b strings.Builder
-	w := 0
+	w := NewWrapper(width)
+	w.Write(s)
+	return w.String()
+}
+
+// Control characters which should be shown like ^A, rather than being sent to
+// the terminal, are marked by moving them to the end of the private use area.
+// Unlike "^A", that keeps the number of runes.
+const (
+	markedControl    = 0x10FF00
+	markedControlEnd = markedControl + 0xA0
+)
+
+// MarkControls marks the control characters in s, other than newlines and tabs,
+// for a [Wrapper].
+func MarkControls(s string) string {
+	marked := func(r rune) bool { return isControl(r) && r != '\n' && r != '\t' }
+	if strings.IndexFunc(s, marked) < 0 {
+		return s
+	}
+	return strings.Map(func(r rune) rune {
+		if marked(r) {
+			return markedControl + r
+		}
+		return r
+	}, s)
+}
+
+// Wrapper lays out text in rows of a terminal. It also finds out where on the
+// screen a position in the text is, for the cursor.
+type Wrapper struct {
+	b     strings.Builder
+	width int
+	x, y  int // where the next character goes
+
+	left   int // characters until the mark, or -1 if there is none
+	mx, my int // where the mark is
+}
+
+func NewWrapper(width int) *Wrapper { return &Wrapper{width: max(width, 1), left: -1} }
+
+// Mark sets the mark at n characters after what was written so far, not
+// counting escape sequences.
+func (w *Wrapper) Mark(n int) { w.left = n }
+
+// EndMark makes room for the cursor if the mark is at the end.
+func (w *Wrapper) EndMark() {
+	if w.left == 0 {
+		w.Write(" ")
+	}
+}
+
+// Cursor returns where the mark is.
+func (w *Wrapper) Cursor() (x, y int) { return w.mx, w.my }
+
+func (w *Wrapper) String() string { return w.b.String() }
+
+// Write adds text, with rows separated by newlines. Tabs become spaces.
+func (w *Wrapper) Write(s string) {
 	for i := 0; i < len(s); {
+		c := s[i]
+		if c >= 0x20 && c < 0x7f && w.left != 0 {
+			// Copy as much plain text at once as fits in the row.
+			if w.x >= w.width {
+				w.newline()
+			}
+			end := i + 1
+			limit := min(len(s), i+w.width-w.x)
+			if w.left > 0 {
+				limit = min(limit, i+w.left)
+			}
+			for end < limit && s[end] >= 0x20 && s[end] < 0x7f {
+				end++
+			}
+			if w.left > 0 {
+				w.left -= end - i
+			}
+			w.b.WriteString(s[i:end])
+			w.x += end - i
+			i = end
+			continue
+		}
 		if n := escapeLen(s[i:]); n > 0 {
-			b.WriteString(s[i : i+n])
+			w.b.WriteString(s[i : i+n])
 			i += n
 			continue
 		}
-		if s[i] == '\n' {
-			b.WriteByte('\n')
-			w = 0
+		if c == '\n' {
+			w.newline()
 			i++
 			continue
 		}
 		r, size := utf8.DecodeRuneInString(s[i:])
-		rw := RuneWidth(r)
-		if w+rw > width {
-			b.WriteByte('\n')
-			w = 0
+		switch {
+		case r == '\t':
+			w.put(" ", 1)
+			for w.x%8 != 0 && w.x < w.width {
+				w.b.WriteByte(' ')
+				w.x++
+			}
+		case r >= markedControl && r < markedControlEnd:
+			shown := Visible(string(r - markedControl))
+			w.put(shown, StringWidth(shown))
+		default:
+			w.put(s[i:i+size], RuneWidth(r))
 		}
-		b.WriteString(s[i : i+size])
-		w += rw
 		i += size
 	}
-	return b.String()
+}
+
+// put adds a character.
+func (w *Wrapper) put(s string, width int) {
+	if w.x+width > w.width {
+		w.newline()
+	}
+	if w.left == 0 {
+		w.mx, w.my = w.x, w.y
+	}
+	if w.left >= 0 {
+		w.left--
+	}
+	w.b.WriteString(s)
+	w.x += width
+}
+
+func (w *Wrapper) newline() {
+	w.b.WriteByte('\n')
+	w.x, w.y = 0, w.y+1
+}
+
+// Styles returns the style that is in effect at the end of s, as the escape
+// sequences which set it.
+func Styles(s string) string {
+	style := ""
+	for {
+		i := strings.Index(s, "\x1b[")
+		if i < 0 {
+			return style
+		}
+		n := escapeLen(s[i:])
+		if seq := s[i : i+n]; seq == "\x1b[0m" || seq == "\x1b[m" {
+			style = ""
+		} else if strings.HasSuffix(seq, "m") {
+			style += seq
+		}
+		s = s[i+n:]
+	}
 }

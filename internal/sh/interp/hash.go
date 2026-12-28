@@ -4,45 +4,212 @@
 package interp
 
 import (
+	"context"
+	"maps"
+	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+
+	"github.com/bn4t/bsh/internal/sh/expand"
 )
 
-// hashTable remembers the programs the shell ran, like bash's. Paths are
-// looked up when listed rather than when a program runs, which already
-// looked it up.
+// hashTable remembers where the programs that the shell ran are, like bash's,
+// so that it doesn't have to search $PATH for them again. As in bash, only
+// changing $PATH or hash -r make the shell notice that another program of the
+// same name was added since.
 type hashTable struct {
 	mu      sync.Mutex
+	path    string // the value of $PATH which the entries are for
 	entries map[string]*hashEntry
 }
 
 type hashEntry struct {
-	path string // set by hash -p or when listed
+	path string
 	hits int
 }
 
-func (h *hashTable) ran(name string) {
-	if strings.ContainsRune(name, '/') {
-		return
-	}
+// find returns the path of a program, or "" if it isn't known. It counts as
+// a use of the entry if ran is set.
+func (h *hashTable) find(name, path string, ran bool) string {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.entries == nil {
-		h.entries = map[string]*hashEntry{}
-	}
 	e := h.entries[name]
-	if e == nil {
-		e = &hashEntry{}
-		h.entries[name] = e
+	if e == nil || h.path != path {
+		return ""
 	}
-	e.hits++
+	if ran {
+		e.hits++
+	}
+	return e.path
 }
 
-// hashBuiltin implements hash [-lrt] [-d] [-p path] [name ...].
-func (r *Runner) hashBuiltin(args []string) exitStatus {
-	var exit exitStatus
+// ownHash returns the shell's table for a value of $PATH, to be modified.
+func (r *Runner) ownHash(path string) *hashTable {
 	h := r.hash
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if r.sharedHash {
+		r.hash = &hashTable{path: h.path, entries: make(map[string]*hashEntry, len(h.entries))}
+		for name, e := range h.entries {
+			clone := *e
+			r.hash.entries[name] = &clone
+		}
+		r.sharedHash = false
+		h = r.hash
+	}
+	if h.path != path || h.entries == nil {
+		h.path, h.entries = path, make(map[string]*hashEntry)
+	}
+	return h
+}
+
+// remember adds a program to the shell's table.
+func (r *Runner) remember(name, file, path string, hits int) {
+	h := r.ownHash(path)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.entries[name] = &hashEntry{path: file, hits: hits}
+}
+
+// forget removes a program from the shell's table, reporting whether it was
+// in there.
+func (r *Runner) forget(name, path string) bool {
+	h := r.ownHash(path)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	_, ok := h.entries[name]
+	delete(h.entries, name)
+	return ok
+}
+
+// standardPath is where command -p looks for programs: what getconf PATH
+// prints.
+const standardPath = "/usr/bin:/bin:/usr/sbin:/sbin"
+
+// findProgram returns the path of the program to run for a command, relative
+// to the current directory, or "" if there is none. hashed is set if it comes
+// from the hash table.
+func (r *Runner) findProgram(hc HandlerContext, name string, stdPath bool) (file string, hashed bool) {
+	if strings.ContainsRune(name, '/') || runtime.GOOS == "windows" && strings.ContainsAny(name, `:\`) {
+		return name, false
+	}
+	if stdPath {
+		file, _ = lookupProgram(hc.Dir, hc.Env, standardPath, name)
+		return file, false
+	}
+	path := hc.Env.Get("PATH").String()
+	// Like bash, PATH=x cmd neither uses nor changes the table.
+	temp := r.writeEnv.kind == scopeTemp && r.writeEnv.values.get(r.writeEnv.normalize("PATH")) != nil
+	useHash := r.opts[optHashAll] && !temp
+	if useHash {
+		if file := r.hash.find(name, path, true); file != "" {
+			return file, true
+		}
+	}
+	file, exec := lookupProgram(hc.Dir, hc.Env, path, name)
+	if useHash && exec && filepath.IsAbs(file) { // others depend on the current directory
+		r.remember(name, file, path, 1)
+	}
+	return file, false
+}
+
+// typePath returns the program which the type builtin reports for a name, or
+// "" if there is none.
+func (r *Runner) typePath(name string) (file string, hashed bool) {
+	path := r.envGet("PATH")
+	if file := r.hash.find(name, path, false); file != "" {
+		return file, true
+	}
+	if file, exec := lookupProgram(r.Dir, r.writeEnv, path, name); exec {
+		return file, false
+	}
+	return "", false
+}
+
+// lookupProgram looks for a program in the directories of path. If there are
+// only files which can't be executed, it returns the first one, like bash,
+// for the error message which results from running it.
+func lookupProgram(dir string, env expand.Environ, path, name string) (file string, exec bool) {
+	if name == "" {
+		return "", false
+	}
+	if strings.ContainsRune(name, '/') {
+		exec, _ = isExecutable(absPath(dir, name))
+		return name, exec
+	}
+	exts := pathExts(env)
+	for elem := range programPaths(env, path, name) {
+		full := elem
+		if !filepath.IsAbs(elem) {
+			full = filepath.Join(dir, elem)
+		}
+		if exts != nil {
+			if found, err := findExecutable("", full, exts); err == nil {
+				return found, true
+			}
+			continue
+		}
+		exec, exists := isExecutable(full)
+		if exec {
+			return elem, true
+		}
+		if exists && file == "" {
+			file = elem
+		}
+	}
+	return file, false
+}
+
+// programPaths yields the paths which a program may have.
+func programPaths(env expand.Environ, path, name string) func(yield func(string) bool) {
+	return func(yield func(string) bool) {
+		for elem := range strings.SplitSeq(path, string(filepath.ListSeparator)) {
+			if rest, ok := strings.CutPrefix(elem, "~"); ok && (rest == "" || rest[0] == '/') {
+				// Like bash, also expand a quoted tilde.
+				elem = env.Get("HOME").String() + rest
+			}
+			switch elem {
+			case "", ".":
+				elem = "./" + name // or else "foo" won't be "./foo"
+			default:
+				elem = filepath.Join(elem, name)
+			}
+			if !yield(elem) {
+				return
+			}
+		}
+	}
+}
+
+// lookPathAll returns every executable with a name in $PATH, in order, for
+// type -a.
+func lookPathAll(dir string, env expand.Environ, name string) []string {
+	if strings.ContainsRune(name, '/') {
+		if exec, _ := isExecutable(absPath(dir, name)); exec {
+			return []string{name}
+		}
+		return nil
+	}
+	var files []string
+	for elem := range programPaths(env, env.Get("PATH").String(), name) {
+		if exec, _ := isExecutable(absPath(dir, elem)); exec {
+			files = append(files, elem)
+		}
+	}
+	return files
+}
+
+// hashBuiltin implements hash [-lr] [-p path] [-dt] [name ...].
+func (r *Runner) hashBuiltin(args []string) exitStatus {
+	defer r.holdOutput()()
+	var exit exitStatus
+	if !r.opts[optHashAll] {
+		r.errf("hash: hashing disabled\n")
+		exit.code = 1
+		return exit
+	}
 	fp := flagParser{remaining: args}
 	var reset, del, show, reusable bool
 	setPath := ""
@@ -59,103 +226,98 @@ func (r *Runner) hashBuiltin(args []string) exitStatus {
 		case "-p":
 			if setPath = fp.value(); setPath == "" {
 				r.errf("hash: -p: option requires an argument\n")
+				r.usage("hash")
 				exit.code = 2
 				return exit
 			}
 		default:
-			r.errf("hash: %s: invalid option\n", flag)
-			r.errf("hash: usage: hash [-lr] [-p pathname] [-dt] [name ...]\n")
-			exit.code = 2
-			return exit
+			return r.badOption("hash", flag)
 		}
 	}
 	names := fp.args()
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if h.entries == nil {
-		h.entries = map[string]*hashEntry{}
-	}
+	path := r.envGet("PATH")
 	if reset {
+		h := r.ownHash(path)
+		h.mu.Lock()
 		clear(h.entries)
+		h.mu.Unlock()
 	}
-	resolve := func(name string) (string, bool) {
-		e := h.entries[name]
-		if e == nil {
-			return "", false
-		}
-		if e.path == "" {
-			path, err := LookPathDir(r.Dir, r.writeEnv, name)
-			if err != nil {
-				return "", false
-			}
-			e.path = path
-		}
-		return e.path, true
-	}
-	if len(names) == 0 {
-		if reset {
-			return exit
-		}
-		if len(h.entries) == 0 {
-			r.out("hash: hash table empty\n")
-			return exit
-		}
-		if !reusable {
-			r.out("hits\tcommand\n")
-		}
-		for _, name := range slices.Sorted(func(yield func(string) bool) {
-			for n := range h.entries {
-				if !yield(n) {
-					return
-				}
-			}
-		}) {
-			path, ok := resolve(name)
-			if !ok {
-				continue
-			}
-			if reusable {
-				r.outf("builtin hash -p %s %s\n", path, name)
-			} else {
-				r.outf("%4d\t%s\n", h.entries[name].hits, path)
-			}
-		}
+	switch {
+	case len(names) > 0:
+	case setPath != "":
+		r.usage("hash")
+		exit.code = 2
+		return exit
+	case show || del:
+		r.errf("hash: %s: option requires an argument\n", map[bool]string{true: "-t", false: "-d"}[show])
+		exit.code = 1
+		return exit
+	case reset:
+		return exit
+	default:
+		r.listHash(path, reusable)
 		return exit
 	}
 	for _, name := range names {
 		switch {
-		case setPath != "":
-			h.entries[name] = &hashEntry{path: setPath}
-		case del:
-			if h.entries[name] == nil {
-				r.errf("hash: %s: not found\n", name)
-				exit.code = 1
-			}
-			delete(h.entries, name)
 		case show:
-			path, ok := resolve(name)
-			if !ok {
+			file := r.hash.find(name, path, false)
+			switch {
+			case file == "":
 				r.errf("hash: %s: not found\n", name)
+				exit.code = 1
+			case reusable:
+				r.outf("builtin hash -p %s %s\n", file, name)
+			case len(names) > 1:
+				r.outf("%s\t%s\n", name, file)
+			default:
+				r.outf("%s\n", file)
+			}
+		case setPath != "":
+			if info, err := r.stat(context.Background(), setPath); err == nil && info.IsDir() {
+				r.errf("hash: %s: Is a directory\n", setPath)
 				exit.code = 1
 				continue
 			}
-			if len(names) > 1 {
-				r.outf("%s\t%s\n", name, path)
-			} else {
-				r.outf("%s\n", path)
+			r.remember(name, setPath, path, 0)
+		case del:
+			if !r.forget(name, path) {
+				r.errf("hash: %s: not found\n", name)
+				exit.code = 1
 			}
+		case strings.ContainsRune(name, '/') || r.isBuiltin(name) || r.Funcs[name] != nil:
+			// not something to look for
 		default:
-			if r.isBuiltin(name) || r.Funcs[name] != nil {
-				continue
-			}
-			path, err := LookPathDir(r.Dir, r.writeEnv, name)
-			if err != nil {
+			file, exec := lookupProgram(r.Dir, r.writeEnv, path, name)
+			if !exec {
 				r.errf("hash: %s: not found\n", name)
 				exit.code = 1
 				continue
 			}
-			h.entries[name] = &hashEntry{path: path}
+			r.remember(name, file, path, 0)
 		}
 	}
 	return exit
+}
+
+func (r *Runner) listHash(path string, reusable bool) {
+	h := r.hash
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if len(h.entries) == 0 || h.path != path {
+		if !reusable {
+			r.out("hash: hash table empty\n")
+		}
+		return
+	}
+	if !reusable {
+		r.out("hits\tcommand\n")
+	}
+	for _, name := range slices.Sorted(maps.Keys(h.entries)) {
+		if e := h.entries[name]; reusable {
+			r.outf("builtin hash -p %s %s\n", e.path, name)
+		} else {
+			r.outf("%4d\t%s\n", e.hits, e.path)
+		}
+	}
 }

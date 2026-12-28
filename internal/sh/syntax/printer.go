@@ -165,7 +165,7 @@ func (p *Printer) Print(w io.Writer, node Node) error {
 		// indenting with spaces
 		tabwidth = int(p.indentSpaces)
 	}
-	p.tabWriter.Init(w, 0, tabwidth, 1, ' ', twmode)
+	p.tabWriter.Init(&byteUnescaper{w: w}, 0, tabwidth, 1, ' ', twmode)
 	w = p.tabWriter
 
 	p.w.Reset(w)
@@ -460,10 +460,39 @@ func (p *Printer) semiOrNewl(s string, pos Pos) {
 
 // litEscaper wraps each byte which the tabwriter would otherwise treat as a
 // cell or line terminator in [tabwriter.Escape], which is "\xff".
+// That byte itself can't be escaped, so [byteUnescaper] restores it.
 var (
-	litEscaper       = strings.NewReplacer("\t", "\xff\t\xff", "\v", "\xff\v\xff", "\f", "\xff\f\xff")
-	litEscaperNoTabs = strings.NewReplacer("\v", "\xff\v\xff", "\f", "\xff\f\xff")
+	litEscaper = strings.NewReplacer("\t", "\xff\t\xff", "\v", "\xff\v\xff", "\f", "\xff\f\xff",
+		"\xff", "\xfe1", "\xfe", "\xfe0")
+	litEscaperNoTabs = strings.NewReplacer("\v", "\xff\v\xff", "\f", "\xff\f\xff",
+		"\xff", "\xfe1", "\xfe", "\xfe0")
 )
+
+// byteUnescaper turns "\xfe1" from [litEscaper] back into "\xff", and "\xfe0"
+// into "\xfe". Neither byte is part of valid UTF-8, so they are rare.
+type byteUnescaper struct {
+	w       io.Writer
+	escaped bool // the last byte was "\xfe"
+}
+
+func (u *byteUnescaper) Write(b []byte) (int, error) {
+	if !u.escaped && bytes.IndexByte(b, '\xfe') < 0 {
+		return u.w.Write(b)
+	}
+	out := make([]byte, 0, len(b))
+	for _, c := range b {
+		if u.escaped {
+			out = append(out, '\xfe'+c-'0')
+			u.escaped = false
+		} else if u.escaped = c == '\xfe'; !u.escaped {
+			out = append(out, c)
+		}
+	}
+	if _, err := u.w.Write(out); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
 
 // writeLit writes literal text, escaping it via [litEscaper]. Tabs are left
 // alone when writing to an extraIndenter, which tells the leading tabs of a
@@ -1118,9 +1147,11 @@ func (p *Printer) paramExp(pe *ParamExp) {
 		if pe.Repl.Orig != nil {
 			p.nestedWord(pe.Repl.Orig)
 		}
-		p.w.WriteByte('/')
 		if pe.Repl.With != nil {
+			p.w.WriteByte('/')
 			p.nestedWord(pe.Repl.With)
+		} else if pe.Repl.Orig != nil {
+			p.w.WriteByte('/') // without Orig, Bash would take it as the pattern
 		}
 	case pe.Names != 0:
 		p.writeLit(pe.Names.String())
@@ -1499,6 +1530,9 @@ func (p *Printer) elemJoin(elems []*ArrayElem, last []Comment) {
 		// Multi-line array expressions don't need to escape newlines.
 		p.heldSeparate(el.Pos(), nil)
 		if p.wroteIndex(el.Index) {
+			if el.Append {
+				p.w.WriteByte('+')
+			}
 			p.w.WriteByte('=')
 		}
 		if el.Value != nil {

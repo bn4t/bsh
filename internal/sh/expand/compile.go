@@ -25,7 +25,7 @@ const DefaultIFS = defaultIFS
 
 // SingleField reports whether the value of an unquoted expansion can't be
 // split into fields nor be a pattern.
-func SingleField(val, ifs string) bool { return singleField(val, ifs) }
+func SingleField(val, ifs string, extGlob bool) bool { return singleField(val, ifs, extGlob) }
 
 // SlicePos clamps a slice offset or length to a sequence of the given size.
 func SlicePos(n, size int) int { return slicePos(n, size) }
@@ -41,5 +41,22 @@ func ReadFieldsIFS(dst []string, s, ifs string, n int) ([]string, bool) {
 	return splitPlain(dst, s, ifs, n)
 }
 
-// PrintfInt parses the argument of a printf verb for integers.
-func PrintfInt(s string) int64 { return parsePrintfInt(s) }
+// NewReplacer returns the [Replacer] for an expansion like ${var/pattern/string}
+// whose pattern doesn't have any expansions, or nil if it never replaces anything.
+func NewReplacer(cfg *Config, repl *syntax.Replace) (*Replacer, error) {
+	e := newExpander(cfg)
+	defer e.release()
+	return e.replacer(repl)
+}
+
+// Replacement returns the string of an expansion like ${var/pattern/string}, if
+// it doesn't have any expansions, as the parts around each unquoted "&".
+func Replacement(cfg *Config, word *syntax.Word) ([]string, error) {
+	e := newExpander(cfg)
+	defer e.release()
+	return e.replacement(word)
+}
+
+// Replace replaces what the pattern matches with the given parts, joined by the
+// text that matched. It fails if the result is too large.
+func (rp *Replacer) Replace(str string, with []string) (string, error) { return rp.replace(str, with) }

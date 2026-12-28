@@ -1,6 +1,7 @@
 package expand
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/bn4t/bsh/internal/sh/internal"
@@ -14,6 +15,23 @@ import (
 
 // simpleParts is the maximum number of parts of a simple word.
 const simpleParts = 8
+
+// plainWord returns the only field of a word which consists of literals that
+// stand for themselves, like most which brace expansion results in.
+func plainWord(word *syntax.Word) (string, bool) {
+	var j joiner
+	if len(word.Parts) > simpleParts {
+		return "", false
+	}
+	for _, wp := range word.Parts {
+		lit, ok := wp.(*syntax.Lit)
+		if !ok || fieldChars.in(lit.Value) {
+			return "", false
+		}
+		j.add(lit.Value)
+	}
+	return j.String(), true
+}
 
 // simpleParam reports whether an expansion is like $x or ${x}, without any
 // operators, for a parameter which holds a single value.
@@ -238,14 +256,21 @@ func (e *expander) simpleFields(fields []string, word *syntax.Word) (_ []string,
 		}
 		if pe, ok := word.Parts[0].(*syntax.ParamExp); ok && simpleParam(pe) {
 			vr := e.Env.Get(pe.Param.Value)
-			if vr.Kind != String || !vr.Set || e.ifs() != defaultIFS || globChars.in(vr.Str) {
+			if vr.Kind != String || !vr.Set || e.mayGlob(vr.Str) {
 				return fields, false, nil
 			}
-			fields = e.splitDefault(fields, vr.Str)
-			return fields, true, nil
+			return e.splitSimple(fields, vr.Str), true, nil
 		}
-		if ae, ok := wp.(*syntax.ArithmExp); ok {
+		if pe, ok := wp.(*syntax.ParamExp); ok && simpleList(pe) {
+			return e.listFields(fields, pe, wp != word.Parts[0])
+		}
+		// Unless it is quoted, the number is split if IFS has any digits.
+		if ae, ok := wp.(*syntax.ArithmExp); ok &&
+			(wp != word.Parts[0] || e.ifs() == defaultIFS || !strings.ContainsAny(e.ifs(), "-0123456789")) {
 			val, err := e.arithmExpansion(ae)
+			if wp == word.Parts[0] && err == nil {
+				return e.splitSimple(fields, val), true, nil // IFS may have digits
+			}
 			e.size += len(val)
 			e.fields++
 			return append(fields, val), true, err
@@ -308,8 +333,103 @@ func (e *expander) simpleFields(fields []string, word *syntax.Word) (_ []string,
 	return fields, true, nil
 }
 
+// simpleList reports whether an expansion results in a list, or the only value
+// of a variable like in ${x[@]}, whatever its operator results in.
+func simpleList(pe *syntax.ParamExp) bool {
+	return mayExpandList(pe) && !pe.Excl && !pe.Length && pe.Bad == "" && !unsupportedParam(pe) && !overridingUnset(pe)
+}
+
+// listFields expands a word which is only a list, as in "${a[@]}" or $*. If ok
+// is false, it is unquoted and may have patterns, so it must be expanded again.
+func (e *expander) listFields(fields []string, pe *syntax.ParamExp, quoted bool) (_ []string, ok bool, _ error) {
+	if !quoted && (pe.Exp != nil || pe.Repl != nil || pe.Slice != nil || e.ifs() != defaultIFS) {
+		return fields, false, nil // an operand might have side effects
+	}
+	p, err := e.resolveParam(pe)
+	if err != nil {
+		return fields, true, err
+	}
+	elems, _, err := e.elemFields(pe, p, quoted)
+	if err != nil {
+		return fields, true, err
+	}
+	if elems == nil {
+		val, err := e.paramExpResolved(pe, p, quoted)
+		if err != nil {
+			return fields, true, err
+		}
+		elems = []string{val}
+	}
+	if quoted {
+		for _, elem := range elems {
+			e.size += len(elem)
+		}
+		e.fields += len(elems)
+		return append(fields, elems...), true, nil
+	}
+	if slices.ContainsFunc(elems, e.mayGlob) {
+		return fields, false, nil
+	}
+	fields = slices.Grow(fields, len(elems))
+	for _, elem := range elems {
+		if fields = e.splitDefault(fields, elem); e.fields > internal.MaxExpandFields {
+			break // the caller fails
+		}
+	}
+	return fields, true, nil
+}
+
+// splitSimple splits a value which is not a pattern, like [splitter.split].
+func (e *expander) splitSimple(fields []string, val string) []string {
+	if e.ifs() == defaultIFS {
+		return e.splitDefault(fields, val)
+	}
+	chars := e.ifsChars()
+	state := betweenFields
+	add := func(field string) {
+		fields = append(fields, field)
+		e.size += len(field)
+		e.fields++
+	}
+	for val != "" && e.fields <= internal.MaxExpandFields {
+		text, delim := chars.next(val)
+		if text > 0 {
+			state = inField
+		}
+		if delim == 0 {
+			add(val)
+			break
+		}
+		space := val[text] == ' ' || val[text] == '\t' || val[text] == '\n'
+		switch {
+		case state == inField:
+			add(val[:text])
+			if state = betweenFields; space {
+				state = afterSpace
+			}
+		case space:
+		case state == afterSpace:
+			state = betweenFields
+		default:
+			add("")
+		}
+		val = val[text+delim:]
+	}
+	return fields
+}
+
 // splitDefault splits a value which is not a pattern using the default IFS.
 func (e *expander) splitDefault(fields []string, val string) []string {
+	if len(val) > 256 {
+		// Count the fields of a large value, rather than growing repeatedly.
+		n := 1
+		for i := range len(val) - 1 {
+			if val[i] <= ' ' && val[i+1] > ' ' {
+				n++
+			}
+		}
+		fields = slices.Grow(fields, min(n, internal.MaxExpandFields+1))
+	}
 	start := -1
 	for i := range len(val) {
 		if c := val[i]; c != ' ' && c != '\t' && c != '\n' {
@@ -338,9 +458,17 @@ func (e *expander) splitDefault(fields []string, val string) []string {
 
 // singleField reports whether the value of an unquoted expansion can't be
 // split into fields nor be a pattern.
-func (e *expander) singleField(val string) bool { return singleField(val, e.ifs()) }
+func (e *expander) singleField(val string) bool { return singleField(val, e.ifs(), e.ExtGlob) }
 
-func singleField(val, ifs string) bool {
+// mayGlob reports whether an unquoted string might be a pattern.
+func (e *expander) mayGlob(val string) bool {
+	return globChars.in(val) || e.ExtGlob && strings.IndexByte(val, '(') >= 0
+}
+
+func singleField(val, ifs string, extGlob bool) bool {
+	if extGlob && strings.IndexByte(val, '(') >= 0 {
+		return false
+	}
 	if ifs == defaultIFS {
 		return !splitChars.in(val)
 	}

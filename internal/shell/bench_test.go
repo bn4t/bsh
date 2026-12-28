@@ -3,6 +3,7 @@ package shell
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -53,6 +54,28 @@ func BenchmarkInteractive(b *testing.B) {
 	b.Run("prompt", func(b *testing.B) {
 		for b.Loop() {
 			sh.prompt()
+		}
+	})
+	b.Run("first-key", func(b *testing.B) {
+		for b.Loop() {
+			sh.cmdCache = &commandCache{}
+			sh.highlight("g")
+		}
+	})
+	dir := b.TempDir()
+	for i := range 20_000 {
+		if err := os.WriteFile(filepath.Join(dir, fmt.Sprintf("file%05d", i)), nil, 0o600); err != nil {
+			b.Fatal(err)
+		}
+	}
+	b.Run("suggest-file", func(b *testing.B) {
+		for b.Loop() {
+			sh.suggestMore("cat " + dir + "/file123")
+		}
+	})
+	b.Run("complete-files", func(b *testing.B) {
+		for b.Loop() {
+			sh.complete("cat "+dir+"/", 5+len(dir))
 		}
 	})
 	b.Run("complete-cmd", func(b *testing.B) {

@@ -10,8 +10,11 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -36,6 +39,11 @@ type Options struct {
 	Name        string   // $0
 	Args        []string // positional parameters
 	HistoryPath string   // "" means history.DefaultPath(); "-" disables history
+	Main        bool     // the shell is what this process is for; see interp.MainShell
+	Flags       []string // options for set, like -e or -o pipefail
+	Shopts      []string // options for shopt, like -sextglob or -uextglob
+	NoProfile   bool     // don't read the profile for a login shell
+	NoEditing   bool     // don't edit lines, even on a terminal
 }
 
 // Shell is a running bsh instance.
@@ -45,6 +53,7 @@ type Shell struct {
 	parser *syntax.Parser
 	hist   *history.Store
 
+	started           bool // the startup files were read
 	jobControl        bool
 	termIntegration   bool                 // write OSC 133/7/2 sequences for the terminal
 	paths             pathCache            // which words name files, for highlighting
@@ -53,6 +62,8 @@ type Shell struct {
 	compTried         map[string]bool      // commands whose completion script was looked for
 	compHelpersLoaded bool                 // bash-completion's helpers are defined
 
+	histExpander *histExpander // remembers searches and substitutions
+
 	// fcRan is the command fc ran, which history records instead of the
 	// line which ran fc.
 	fcRan string
@@ -60,9 +71,13 @@ type Shell struct {
 	lastStatus   int
 	lastDuration time.Duration
 	cmdNumber    int
-	warnedJobs   bool // "There are stopped jobs." was shown for this exit attempt
+	killedBy     syscall.Signal // the signal which ended the script, if any
+	warnedJobs   bool           // "There are stopped jobs." was shown for this exit attempt
+
+	atPrompt atomic.Pointer[func()] // what Ctrl-C does while a line is read without the editor
 
 	cmdCache *commandCache
+	files    dirCache // for completing file names
 
 	jobsCtx    context.Context
 	cancelJobs context.CancelFunc
@@ -72,26 +87,30 @@ type Shell struct {
 func New(opts Options) (*Shell, error) {
 	sh := &Shell{
 		opts:     opts,
-		parser:   syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.ArithmTexts(true)),
 		cmdCache: &commandCache{},
 	}
+	sh.parser = sh.newParser()
 	sh.jobsCtx, sh.cancelJobs = context.WithCancel(context.Background())
 
 	env := os.Environ()
 	env = setEnv(env, "BSH_VERSION", Version)
+	shlvl, _ := strconv.Atoi(os.Getenv("SHLVL"))
+	env = setEnv(env, "SHLVL", strconv.Itoa(max(shlvl, 0)+1))
 	if opts.Interactive || opts.Login {
-		shlvl := 1
-		if v := os.Getenv("SHLVL"); v != "" {
-			_, _ = fmt.Sscanf(v, "%d", &shlvl)
-			shlvl++
-		}
-		env = setEnv(env, "SHLVL", fmt.Sprint(shlvl))
 		if exe, err := os.Executable(); err == nil {
 			env = setEnv(env, "SHELL", exe)
 		}
 	}
 
-	params := append([]string{"--"}, opts.Args...)
+	if !opts.Interactive {
+		// That's how files which both kinds of shells read tell them apart.
+		env = slices.DeleteFunc(env, func(kv string) bool {
+			return strings.HasPrefix(kv, "PS1=") || strings.HasPrefix(kv, "PS2=")
+		})
+	}
+
+	params := append(slices.Clone(opts.Flags), "--")
+	params = append(params, opts.Args...)
 	runnerOpts := []interp.RunnerOption{
 		interp.Env(expand.ListEnviron(env...)),
 		interp.StdIO(os.Stdin, os.Stdout, os.Stderr),
@@ -104,6 +123,10 @@ func New(opts Options) (*Shell, error) {
 		interp.Builtin("complete", sh.completeHandler),
 		interp.Builtin("compopt", sh.completeHandler),
 		interp.BackgroundContext(sh.jobsCtx),
+		interp.MainShell(opts.Main),
+	}
+	for _, flag := range opts.Shopts {
+		runnerOpts = append(runnerOpts, interp.BashOpts(flag[:2], flag[2:]))
 	}
 	if opts.Interactive {
 		runnerOpts = append(runnerOpts, interp.NotFoundHint(sh.notFoundHint))
@@ -132,22 +155,30 @@ func New(opts Options) (*Shell, error) {
 			path = history.DefaultPath()
 		}
 		h, err := history.Open(path)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "bsh: history disabled: %v\n", err)
+		if path == os.DevNull {
+			h = history.InMemory("") // it's how one asks for that
+		} else if err != nil {
+			fmt.Fprintf(os.Stderr, "bsh: history won't be saved: %v\n", err)
+			h = history.InMemory(path)
 		} else {
 			if h.ImportErr != nil {
 				fmt.Fprintf(os.Stderr, "bsh: could not import the previous history: %v\n", h.ImportErr)
 			}
 			h.Preload()
-			sh.hist = h
 		}
+		sh.hist = h
 	}
 	return sh, nil
 }
 
 // Close releases resources held by the shell.
 func (sh *Shell) Close() {
-	sh.cancelJobs()
+	if sh.opts.Interactive || !sh.opts.Main {
+		sh.cancelJobs()
+	} else {
+		// The programs a script left in the background outlive it.
+		sh.runner.Finish()
+	}
 	if sh.hist != nil {
 		sh.hist.Close()
 	}
@@ -178,30 +209,31 @@ func exitStatus(err error) int {
 	return 1
 }
 
-// parse parses a whole program. label names the source in error messages;
-// the parsed file is always named after the shell, which makes it $0.
-func (sh *Shell) parse(r io.Reader, label string) (*syntax.File, bool) {
-	file, err := sh.parser.Parse(r, sh.name())
-	if err != nil {
-		var pe syntax.ParseError
-		if errors.As(err, &pe) {
-			// Located like bash's syntax errors.
-			switch line := pe.Pos.Line(); {
-			case label == "" && sh.opts.Interactive:
-				fmt.Fprintf(os.Stderr, "%s: %s\n", sh.name(), pe.Text)
-			case label == "":
-				fmt.Fprintf(os.Stderr, "%s: line %d: %s\n", sh.name(), line, pe.Text)
-			case label == "-c" || label == "PROMPT_COMMAND":
-				fmt.Fprintf(os.Stderr, "%s: %s: line %d: %s\n", sh.name(), label, line, pe.Text)
-			default:
-				fmt.Fprintf(os.Stderr, "%s: line %d: %s\n", label, line, pe.Text)
-			}
-		} else {
-			fmt.Fprintf(os.Stderr, "bsh: %v\n", err)
-		}
-		return nil, false
+// newParser returns a parser for the commands which the shell runs.
+func (sh *Shell) newParser() *syntax.Parser {
+	return syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.ArithmTexts(true),
+		syntax.Aliases(func(name string) (string, bool) { return sh.runner.Alias(name) }))
+}
+
+// reportSyntaxError prints an error from parsing a program. label names its
+// source.
+func (sh *Shell) reportSyntaxError(err error, label string) {
+	var pe syntax.ParseError
+	if !errors.As(err, &pe) {
+		fmt.Fprintf(os.Stderr, "bsh: %v\n", err)
+		return
 	}
-	return file, true
+	// Located like bash's syntax errors.
+	switch line := pe.Pos.Line(); {
+	case label == "" && sh.opts.Interactive:
+		fmt.Fprintf(os.Stderr, "%s: %s\n", sh.name(), pe.Text)
+	case label == "":
+		fmt.Fprintf(os.Stderr, "%s: line %d: %s\n", sh.name(), line, pe.Text)
+	case label == "-c" || label == "PROMPT_COMMAND":
+		fmt.Fprintf(os.Stderr, "%s: %s: line %d: %s\n", sh.name(), label, line, pe.Text)
+	default:
+		fmt.Fprintf(os.Stderr, "%s: line %d: %s\n", label, line, pe.Text)
+	}
 }
 
 func (sh *Shell) name() string {
@@ -223,25 +255,30 @@ func reportError(err error) {
 
 // runScript runs a whole program, like a script or a -c string.
 func (sh *Shell) runScript(ctx context.Context, r io.Reader, label string) int {
-	file, ok := sh.parse(r, label)
-	if !ok {
-		return 2
-	}
 	switch label {
 	case "-c":
 		sh.runner.SetInvocationFlags("c")
 	case "":
 		sh.runner.SetInvocationFlags("s") // standard input
-	default:
+	}
+	if !sh.started {
+		sh.started = true
+		if sh.startup(ctx) {
+			return sh.lastStatus
+		}
+	}
+	if label != "" && label != "-c" {
 		sh.runner.SetMainFile(label) // a script file, for BASH_SOURCE
 	}
-	err := sh.runner.Run(ctx, file)
+	// The program is named after the shell, which makes it $0.
+	err := sh.runner.RunScript(ctx, sh.scriptReader(r), sh.name(), func(err error) { sh.reportSyntaxError(err, label) })
 	var sig fatalSignal
 	if errors.As(context.Cause(ctx), &sig) {
 		// Like bash, the EXIT trap still runs, which the cancelled
 		// context prevented.
 		sh.runExitTrap()
-		return 128 + int(sig) // like a shell killed by the signal
+		sh.killedBy = syscall.Signal(sig)
+		return 128 + int(sig)
 	}
 	reportError(err)
 	return exitStatus(err)
@@ -252,25 +289,30 @@ func (sh *Shell) runScript(ctx context.Context, r io.Reader, label string) int {
 // line but not the shell, and EXIT traps only fire when the shell exits.
 // It reports whether the shell should exit.
 func (sh *Shell) runInteractive(ctx context.Context, src, label string) (int, bool) {
-	file, ok := sh.parse(strings.NewReader(src), label)
-	if !ok {
-		return 2, false
-	}
 	status := sh.lastStatus
-	for _, stmt := range file.Stmts {
-		err := sh.runner.Run(ctx, stmt)
-		status = exitStatus(err)
-		if ctx.Err() != nil {
-			// The shell itself got Ctrl-C, e.g. in a loop of builtins.
-			fmt.Fprintln(os.Stderr) // move past the ^C the terminal echoed
-			return 130, false
+	// Not with sh.parser, as a command such as fc may run others in turn.
+	for stmts, err := range sh.newParser().Lines(strings.NewReader(src), sh.name()) {
+		if err != nil {
+			sh.reportSyntaxError(err, label)
+			sh.runner.SetLastStatus(2)
+			return 2, false
 		}
-		reportError(err)
-		if sh.runner.Exited() {
-			return status, true
-		}
-		if sh.runner.Abandoned() {
-			break
+		for _, stmt := range stmts {
+			err := sh.runner.Run(ctx, stmt)
+			status = exitStatus(err)
+			if ctx.Err() != nil {
+				// The shell itself got Ctrl-C, e.g. in a loop of builtins.
+				fmt.Fprintln(os.Stderr) // move past the ^C the terminal echoed
+				sh.runner.SetLastStatus(130)
+				return 130, false
+			}
+			reportError(err)
+			if sh.runner.Exited() {
+				return status, true
+			}
+			if sh.runner.Abandoned() {
+				return status, false
+			}
 		}
 	}
 	return status, false
@@ -299,52 +341,18 @@ func (sh *Shell) RunReader(r io.Reader, label string) int {
 	return sh.runScript(ctx, r, label)
 }
 
-// fatalSignal is the cause of a script's context being cancelled by a
-// signal, for its exit status.
-type fatalSignal syscall.Signal
-
-func (s fatalSignal) Error() string { return syscall.Signal(s).String() }
-
-// signalContext returns a context cancelled when the shell gets SIGINT or
-// SIGTERM, so that programs are stopped and the EXIT trap runs, unless a
-// trap set in the script handles the signal.
-func signalContext() (context.Context, func()) {
-	ctx, cancel := context.WithCancelCause(context.Background())
-	// A signal which a trap ignored and then reset ends the script too.
-	interp.SetDefaultSignalHandler(func(sig os.Signal) {
-		if ss, ok := sig.(syscall.Signal); ok {
-			cancel(fatalSignal(ss))
-		}
-	})
-	ch := make(chan os.Signal, 2)
-	signal.Notify(ch, os.Interrupt, syscall.SIGTERM)
-	go func() {
-		for sig := range ch {
-			if interp.SignalTrapped(sig) {
-				continue
-			}
-			cancel(fatalSignal(sig.(syscall.Signal)))
-			return
-		}
-	}()
-	return ctx, func() {
-		interp.SetDefaultSignalHandler(nil)
-		signal.Stop(ch)
-		close(ch)
-		cancel(nil)
-	}
-}
-
 // sourceFile runs a startup file if it exists, and reports whether it ran exit.
 func (sh *Shell) sourceFile(ctx context.Context, path string) bool {
-	data, err := os.ReadFile(path)
-	if err != nil {
+	if _, err := os.Stat(path); err != nil {
 		if !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(os.Stderr, "bsh: %v\n", err)
 		}
 		return false
 	}
-	status, exited := sh.runInteractive(ctx, string(data), path)
+	if !strings.Contains(path, "/") {
+		path = "./" + path // not one in $PATH
+	}
+	status, exited := sh.runInteractive(ctx, "builtin source "+quoteWord(path, 0), "")
 	if exited {
 		sh.lastStatus = status
 	}
@@ -365,7 +373,10 @@ func ConfigDir() string {
 // startup sources profile and rc files, and reports whether one ran exit.
 func (sh *Shell) startup(ctx context.Context) bool {
 	home, _ := os.UserHomeDir()
-	if sh.opts.Login {
+	if _, ok := os.LookupEnv("PS1"); !ok && sh.opts.Interactive {
+		sh.runInteractive(ctx, "PS1='"+defaultPS1+"'", "")
+	}
+	if sh.opts.Login && !sh.opts.NoProfile {
 		if sh.sourceFile(ctx, "/etc/profile") {
 			return true
 		}
@@ -389,6 +400,12 @@ func (sh *Shell) startup(ctx context.Context) bool {
 			rc = filepath.Join(ConfigDir(), "bshrc")
 		}
 		return sh.sourceFile(ctx, rc)
+	}
+	if env := os.Getenv("BASH_ENV"); env != "" && !sh.opts.Interactive {
+		if strings.ContainsAny(env, "$`") {
+			env = sh.substitutePrompt(env)
+		}
+		return sh.sourceFile(ctx, sh.expandTilde(env))
 	}
 	return false
 }
@@ -421,6 +438,8 @@ func (sh *Shell) Interactive() int {
 			mu.Lock()
 			if cancelCurrent != nil {
 				cancelCurrent()
+			} else if f := sh.atPrompt.Load(); f != nil {
+				(*f)()
 			}
 			mu.Unlock()
 		}
@@ -450,6 +469,7 @@ func (sh *Shell) Interactive() int {
 			// Commands from other sessions become suggestions too.
 			sh.hist.Refresh()
 		}
+		sh.files.clear()
 		return editor.Config{
 			Prompt:       sh.prompt() + sh.promptEnd(),
 			ContPrompt:   sh.contPrompt(),
@@ -462,27 +482,49 @@ func (sh *Shell) Interactive() int {
 			EditExternal: sh.editExternal,
 		}
 	}
+	eofs := 0 // in a row
 	handle := func(req editor.Request) editor.Response {
+		if !req.EOF {
+			eofs = 0
+		}
 		switch {
 		case req.EOF:
+			if eofs++; req.Typed && eofs <= sh.ignoredEOFs() {
+				fmt.Fprintln(os.Stderr, `Use "exit" to leave the shell.`)
+				return editor.Response{Next: nextPrompt()}
+			}
 			if sh.stoppedJobsWarning() {
 				return editor.Response{Next: nextPrompt()}
+			}
+			if req.Typed {
+				fmt.Fprintln(os.Stderr, "exit") // like bash
 			}
 			sh.runExitTrap()
 			sh.runner.HangupJobs()
 			return editor.Response{Exit: true}
 		case req.Interrupted:
 			sh.lastStatus = 130
+			sh.runner.SetLastStatus(130)
 			sh.warnedJobs = false
 		case strings.TrimSpace(req.Line) != "":
-			line, changed, err := sh.expandHistory(req.Line)
+			expanded, err := sh.expandHistory(req.Line)
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "bsh: %v\n", err)
-				sh.lastStatus = 1
 				return editor.Response{Next: nextPrompt()}
 			}
-			if changed {
-				fmt.Println(line) // like bash, show what runs
+			line := expanded.line
+			if expanded.changed && sh.runner.Shopt("histverify") && !expanded.printOnly {
+				// Let the user edit the result before it runs.
+				next := nextPrompt()
+				next.Initial = line
+				return editor.Response{Next: next}
+			}
+			if expanded.changed {
+				fmt.Fprintln(os.Stderr, line) // like bash, show what runs
+			}
+			if expanded.printOnly {
+				sh.record(line, sh.runner.Dir, sh.lastStatus, time.Now(), 0)
+				return editor.Response{Next: nextPrompt()}
 			}
 			exited := false
 			runCtx(func(ctx context.Context) { exited = sh.execLine(ctx, line) })
@@ -498,8 +540,9 @@ func (sh *Shell) Interactive() int {
 		}
 		return editor.Response{Next: nextPrompt()}
 	}
-	if !term.IsTerminal(int(os.Stdin.Fd())) {
-		// bsh -i reading from a pipe or file: no line editing, like bash.
+	if t := os.Getenv("TERM"); !term.IsTerminal(int(os.Stdin.Fd())) || sh.opts.NoEditing || t == "" || t == "dumb" {
+		// There is no line editing when bsh -i reads from a pipe or file, like
+		// in bash, or on a terminal which can't show it, such as Emacs' shells.
 		return sh.plainLoop(nextPrompt(), handle)
 	}
 	if err := editor.Run(nextPrompt(), handle); err != nil {
@@ -507,6 +550,19 @@ func (sh *Shell) Interactive() int {
 		return 1
 	}
 	return sh.lastStatus
+}
+
+// ignoredEOFs returns how often Ctrl-D has to be pressed before it exits the
+// shell, which IGNOREEOF and set -o ignoreeof set.
+func (sh *Shell) ignoredEOFs() int {
+	if vr := sh.lookupVar("IGNOREEOF"); vr.IsSet() {
+		if n, err := strconv.Atoi(vr.String()); err == nil && n >= 0 {
+			return n
+		}
+	} else if !sh.runner.Option("ignoreeof") {
+		return 0
+	}
+	return 10
 }
 
 // stoppedJobsWarning implements bash's guard against exiting with stopped
@@ -575,7 +631,11 @@ func (sh *Shell) record(line, cwd string, status int, start time.Time, dur time.
 	if strings.HasPrefix(line, " ") || strings.TrimSpace(line) == "" {
 		return
 	}
-	line = strings.TrimRight(line, " \t\n")
+	trimmed := strings.TrimRight(line, " \t\n")
+	if escapes := len(trimmed) - len(strings.TrimRight(trimmed, `\`)); escapes%2 == 1 && len(trimmed) < len(line) {
+		trimmed = line[:len(trimmed)+1] // a file name may end with a space
+	}
+	line = trimmed
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	if sh.getVar("BSH_HISTORY_DEDUPE") != "0" {
@@ -597,81 +657,93 @@ func (sh *Shell) record(line, cwd string, status int, start time.Time, dur time.
 // needsMore reports whether src is an unfinished command (open quote,
 // unterminated if/for, trailing pipe, ...).
 func (sh *Shell) needsMore(src string) bool {
-	if strings.HasSuffix(src, "\\") && !strings.HasSuffix(src, "\\\\") {
+	if n := len(src) - len(strings.TrimRight(src, `\`)); n%2 == 1 && !endsInComment(src) {
 		return true
 	}
-	file, err := sh.parser.Parse(strings.NewReader(src), "")
-	if err != nil {
+	if _, err := sh.parser.Parse(strings.NewReader(src), ""); err != nil {
 		return syntax.IsIncomplete(err)
 	}
-	return hasOpenHeredoc(file, src)
+	return sh.parser.OpenHeredoc()
 }
 
-// hasOpenHeredoc reports whether a here-document in file has no terminating
-// delimiter line yet. The parser accepts end of input as the terminator, but
-// an interactive shell should keep reading lines until the delimiter.
-func hasOpenHeredoc(file *syntax.File, src string) bool {
-	lines := strings.Split(src, "\n")
-	open := false
-	syntax.Walk(file, func(node syntax.Node) bool {
-		r, ok := node.(*syntax.Redirect)
-		if !ok || open || (r.Op != syntax.Hdoc && r.Op != syntax.DashHdoc) || r.Word == nil {
-			return !open
-		}
-		delim := strings.NewReplacer(`"`, "", `'`, "", `\`, "").Replace(src[r.Word.Pos().Offset():r.Word.End().Offset()])
-		found := false
-		for _, l := range lines[min(int(r.Pos().Line()), len(lines)):] {
-			if r.Op == syntax.DashHdoc {
-				l = strings.TrimLeft(l, "\t")
-			}
-			if l == delim {
+// endsInComment reports whether the last line of src ends with a comment.
+func endsInComment(src string) bool {
+	if !strings.Contains(src, "#") {
+		return false
+	}
+	found := false
+	p := syntax.NewParser(syntax.Variant(syntax.LangBash), syntax.KeepComments(true))
+	// If the rest is unfinished, more input follows either way.
+	if file, err := p.Parse(strings.NewReader(src), ""); err == nil {
+		syntax.Walk(file, func(node syntax.Node) bool {
+			if c, ok := node.(*syntax.Comment); ok && int(c.End().Offset()) == len(src) {
 				found = true
-				break
 			}
-		}
-		open = !found
-		return !open
-	})
-	return open
+			return !found
+		})
+	}
+	return found
 }
 
 func (sh *Shell) runPromptCommand(ctx context.Context) {
-	pc := sh.getVar("PROMPT_COMMAND")
-	if pc == "" {
-		return
+	var cmds []string
+	if vr := sh.lookupVar("PROMPT_COMMAND"); vr.Kind == expand.Indexed {
+		cmds = slices.Clone(vr.List)
+	} else {
+		cmds = []string{vr.String()}
 	}
-	saved := sh.lastStatus
-	sh.runInteractive(ctx, pc, "PROMPT_COMMAND")
-	sh.lastStatus = saved
-	sh.setLastStatus(ctx, sh.runner) // like bash, keep $? from the user's command
+	// Like bash, keep $? from the user's command, for each of them.
+	restore := sh.runner.SaveStatus()
+	for _, cmd := range cmds {
+		if cmd != "" {
+			sh.runInteractive(ctx, cmd, "PROMPT_COMMAND")
+			restore()
+		}
+	}
 }
 
 // getVar returns the value of a shell variable.
-func (sh *Shell) getVar(name string) string {
+func (sh *Shell) getVar(name string) string { return sh.lookupVar(name).String() }
+
+func (sh *Shell) lookupVar(name string) expand.Variable {
 	if vr, ok := sh.runner.Vars[name]; ok {
-		return vr.String()
+		return vr
 	}
-	return sh.runner.Env.Get(name).String()
+	return sh.runner.Env.Get(name)
 }
 
+// home returns the user's home directory, which is what HOME says.
+func (sh *Shell) home() string { return sh.getVar("HOME") }
+
 func (sh *Shell) isAlias(name string) bool {
-	for _, a := range sh.runner.Aliases() {
-		if a == name {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(sh.runner.Aliases(), name)
 }
 
 // plainLoop is the read-eval-print loop without the line editor, for an
 // interactive shell whose input isn't a terminal. Prompts go to stderr.
 func (sh *Shell) plainLoop(cfg editor.Config, handle func(editor.Request) editor.Response) int {
 	for {
-		fmt.Fprint(os.Stderr, cfg.Prompt)
+		prompt, cont := cfg.Prompt, cfg.ContPrompt
+		if t := os.Getenv("TERM"); t == "" || t == "dumb" {
+			prompt, cont = term.Strip(prompt), term.Strip(cont)
+		}
+		fmt.Fprint(os.Stderr, prompt)
+		var interrupted atomic.Bool
+		onInterrupt := func() {
+			// The terminal already dropped what was typed.
+			interrupted.Store(true)
+			fmt.Fprint(os.Stderr, "\n"+prompt)
+		}
+		sh.atPrompt.Store(&onInterrupt)
 		var buf strings.Builder
 		eof := false
 		for {
 			line, ok := readLine(os.Stdin)
+			if interrupted.Swap(false) {
+				buf.Reset()
+				sh.lastStatus = 130
+				sh.runner.SetLastStatus(130)
+			}
 			if !ok && line == "" {
 				eof = true
 				break
@@ -683,14 +755,20 @@ func (sh *Shell) plainLoop(cfg editor.Config, handle func(editor.Request) editor
 			if !ok || !sh.needsMore(buf.String()) {
 				break
 			}
-			fmt.Fprint(os.Stderr, cfg.ContPrompt)
+			fmt.Fprint(os.Stderr, cont)
 		}
+		sh.atPrompt.Store(nil)
 		if eof && buf.Len() == 0 {
-			fmt.Fprintln(os.Stderr, "exit")
-			if resp := handle(editor.Request{EOF: true}); resp.Exit {
+			tty := term.IsTerminal(os.Stdin.Fd())
+			resp := handle(editor.Request{EOF: true, Typed: tty})
+			if resp.Exit || !tty { // or nothing more to read
+				if !tty {
+					fmt.Fprintln(os.Stderr, "exit")
+				}
 				return sh.lastStatus
 			}
-			return sh.lastStatus // input is gone; nothing more to read
+			cfg = resp.Next
+			continue
 		}
 		resp := handle(editor.Request{Line: buf.String()})
 		if resp.Exit {

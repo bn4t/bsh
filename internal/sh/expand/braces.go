@@ -28,10 +28,22 @@ func Braces(word *syntax.Word) []*syntax.Word {
 		if err != nil {
 			return false
 		}
-		all = append(all, w)
+		all = append(all, copyWord(w))
 		return true
 	})
 	return all
+}
+
+// copyWord copies a word yielded by [bracesSeq], which is reused.
+func copyWord(w *syntax.Word) *syntax.Word {
+	parts := slices.Clone(w.Parts)
+	for i, part := range parts {
+		if lit, ok := part.(*syntax.Lit); ok {
+			lit := *lit
+			parts[i] = &lit
+		}
+	}
+	return &syntax.Word{Parts: parts}
 }
 
 // BracesSeq performs brace expansion on a word, given that it contains any
@@ -47,6 +59,9 @@ func Braces(word *syntax.Word) []*syntax.Word {
 func BracesSeq(cfg *Config, word *syntax.Word) iter.Seq2[*syntax.Word, error] {
 	return func(yield func(*syntax.Word, error) bool) {
 		bracesSeq(word, func(w *syntax.Word, _ int, err error) bool {
+			if err == nil {
+				w = copyWord(w)
+			}
 			return yield(w, err)
 		})
 	}
@@ -54,6 +69,7 @@ func BracesSeq(cfg *Config, word *syntax.Word) iter.Seq2[*syntax.Word, error] {
 
 // bracesSeq implements [BracesSeq], also yielding the depth of recursion
 // at which each word is yielded. It returns false if iteration stopped early.
+// A word is only valid until yield returns.
 func bracesSeq(word *syntax.Word, yield func(w *syntax.Word, depth int, err error) bool) bool {
 	count := 0
 	return bracesSeqRec(nil, word.Parts, nil, 0, func(w *syntax.Word, depth int, err error) bool {
@@ -109,7 +125,7 @@ func bracesSeqRec(prefix, parts []syntax.WordPart, rest *braceRest, depth int, y
 		}
 		prefix = append(prefix, parts...)
 		if rest == nil {
-			return yield(&syntax.Word{Parts: slices.Clone(prefix)}, depth, nil)
+			return yield(&syntax.Word{Parts: prefix}, depth, nil)
 		}
 		parts, rest = rest.parts, rest.next
 	}
@@ -164,8 +180,8 @@ func braceSequence(br *syntax.BraceExp, yield func(*syntax.Lit) bool) bool {
 			step = uint64(n)
 		}
 	}
+	lit := &syntax.Lit{} // reused for each element
 	for n := from; ; {
-		lit := &syntax.Lit{}
 		switch {
 		case chars:
 			lit.Value = string(rune(n))

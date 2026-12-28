@@ -5,6 +5,7 @@ package interp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -12,7 +13,6 @@ import (
 	"io/fs"
 	mathrand "math/rand/v2"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -193,144 +193,110 @@ type ExecHandlerFunc func(ctx context.Context, args []string) error
 func DefaultExecHandler(killTimeout time.Duration) ExecHandlerFunc {
 	return func(ctx context.Context, args []string) error {
 		hc := HandlerCtx(ctx)
-		path, err := LookPathDir(hc.Dir, hc.Env, args[0])
-		if err != nil {
-			if strings.ContainsRune(args[0], '/') {
-				fmt.Fprintf(hc.Stderr, "%s%s: No such file or directory\n", hc.shellErrPrefix(), args[0])
-				return ExitStatus(127)
+		r := hc.runner
+		opts := r.execOpts
+		r.execOpts = execOpts{}
+		cmd := program{args: args, replace: opts.replace || r.isLastCommand(hc.Pos)}
+		if opts.argv0 != "" || opts.login {
+			argv0 := cmp.Or(opts.argv0, args[0])
+			if opts.login {
+				argv0 = "-" + argv0
 			}
-			if r := hc.runner; r != nil && r.Funcs["command_not_found_handle"] != nil {
-				// Like bash, run the user's handler in a subshell.
-				r2 := r.subshell(false)
-				r2.stdin, r2.stdout, r2.stderr = hc.runner.stdin, hc.Stdout, hc.Stderr
-				r2.call(ctx, hc.Pos, append([]string{"command_not_found_handle"}, args...))
-				r2.exitSubshell()
-				if r2.exit.code != 0 {
-					return ExitStatus(r2.exit.code)
-				}
-				return nil
+			cmd.args = append([]string{argv0}, args[1:]...)
+		}
+		path, hashed := r.findProgram(hc, args[0], opts.stdPath)
+		if path != "" && opts.replace {
+			r.dropTraps()
+		}
+		for path != "" {
+			cmd.path = path
+			cmd.env = r.programEnv(hc.Env, path, opts.emptyEnv)
+			err := runProgram(ctx, hc, killTimeout, cmd)
+			se, failed := err.(startError)
+			switch {
+			case !failed:
+				return err
+			case hashed && errors.Is(err, fs.ErrNotExist):
+				// The file is gone. Bash only looks for another one with
+				// shopt -s checkhash, which is of no use to anyone.
+				r.forget(args[0], hc.Env.Get("PATH").String())
+				path, hashed = r.findProgram(hc, args[0], opts.stdPath)
+			case isENOEXEC(err):
+				// Like other shells, run a file which the kernel refuses to
+				// execute with ENOEXEC, such as a script without a shebang line,
+				// as a shell script with a new copy of the shell.
+				r.reportBgStart(0) // the nested shell isn't one program
+				return runScriptENOEXEC(ctx, hc, killTimeout, cmd)
+			default:
+				r.execFailed = opts.replace
+				return se.report(hc, cmd)
 			}
-			hint := ""
-			if r := hc.runner; r != nil && r.notFoundHint != nil {
-				hint = r.notFoundHint(args[0])
-			}
-			fmt.Fprintf(hc.Stderr, "%s%s: command not found%s\n", hc.shellErrPrefix(), args[0], hint)
+		}
+		if opts.builtin != "" {
+			r.execFailed = opts.replace
+			hc.errf("%s: %s: not found\n", opts.builtin, args[0])
 			return ExitStatus(127)
 		}
-		if g := jobGroupFrom(ctx); g != nil && hc.runner.jc != nil {
-			return runJobProcess(ctx, g, hc, killTimeout, path, args)
-		}
-		extra, extraStarted, extraDone, err := hc.runner.extraFiles()
-		if err != nil {
-			return err
-		}
-		defer extraDone()
-		defer extraStarted()
-		newCmd := func() *exec.Cmd {
-			cmd := exec.CommandContext(ctx, path)
-			cmd.Args = args
-			cmd.Env = execEnv(hc.Env)
-			cmd.Dir = hc.Dir
-			cmd.Stdin = hc.Stdin
-			cmd.Stdout = hc.Stdout
-			cmd.Stderr = hc.Stderr
-			cmd.ExtraFiles = extra
-			if killTimeout > 0 && runtime.GOOS != "windows" {
-				// On cancellation, send an interrupt signal first, and let
-				// WaitDelay escalate to a kill signal if the process does not
-				// exit in time. Otherwise, keep the default of killing right away.
-				cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
-				cmd.WaitDelay = killTimeout
+		if r.Funcs["command_not_found_handle"] != nil {
+			// Like bash, run the user's handler in a subshell.
+			r2 := r.subshell(false)
+			r2.stdin, r2.stdout, r2.stderr = hc.runner.stdin, hc.Stdout, hc.Stderr
+			r2.call(ctx, hc.Pos, append([]string{"command_not_found_handle"}, args...))
+			r2.exitSubshell(ctx)
+			if r2.exit.code != 0 {
+				return ExitStatus(r2.exit.code)
 			}
-			return cmd
+			return nil
 		}
-		cmd := newCmd()
-		err = cmd.Start()
-		// On Unix, a concurrently forked process may briefly hold a write
-		// file descriptor for the file inherited before its exec, making
-		// our exec fail with ETXTBSY; see https://go.dev/issue/22315.
-		// The window is short-lived, so retry with backoff. A failed Start
-		// closes the command's pipes, so build a fresh one for each attempt.
-		for delay := time.Millisecond; isETXTBSY(err) && delay < 300*time.Millisecond; delay *= 2 {
-			time.Sleep(delay)
-			cmd = newCmd()
-			err = cmd.Start()
+		hint := ""
+		if r.notFoundHint != nil {
+			hint = r.notFoundHint(args[0])
 		}
-		if isENOEXEC(err) {
-			// Like other shells, run a file which the kernel refuses to
-			// execute with ENOEXEC, such as a script without a shebang line,
-			// as a shell script with a new copy of the shell.
-			hc.runner.reportBgStart(0) // the nested shell isn't one program
-			return runScriptENOEXEC(ctx, hc, killTimeout, path, args)
-		}
-		if err == nil {
-			hc.runner.reportBgStart(cmd.Process.Pid)
-			hc.runner.execStarted()
-			err = cmd.Wait()
-		}
-
-		switch err := err.(type) {
-		case *exec.ExitError:
-			// Windows and Plan9 do not have support for [syscall.WaitStatus]
-			// with methods like Signaled and Signal, so for those, [waitStatus] is a no-op.
-			// Note: [waitStatus] is an alias [syscall.WaitStatus]
-			if status, ok := err.Sys().(waitStatus); ok && status.Signaled() {
-				if ctx.Err() != nil {
-					return ctx.Err()
-				}
-				return ExitStatus(128 + status.Signal())
-			}
-			return ExitStatus(err.ExitCode())
-		case *exec.Error:
-			// did not start
-			fmt.Fprintf(hc.Stderr, "%s%v\n", hc.ErrorPrefix(), err)
-			return ExitStatus(127)
-		default:
-			// The command exited with success, but WaitDelay elapsed with its
-			// I/O pipes still open, e.g. due to an orphaned subprocess.
-			if errors.Is(err, exec.ErrWaitDelay) {
-				return nil
-			}
-			return err
-		}
+		hc.errf("%s: command not found%s\n", args[0], hint)
+		return ExitStatus(127)
 	}
+}
+
+// errf prints an error message of the interpreter itself.
+func (hc HandlerContext) errf(format string, args ...any) {
+	fmt.Fprintf(hc.Stderr, "%s"+format, append([]any{hc.shellErrPrefix()}, args...)...)
 }
 
 // runScriptENOEXEC runs a file as a shell script with a new shell,
 // as POSIX requires when the kernel fails to execute it with ENOEXEC.
 // The new shell does not inherit functions or unexported variables.
-func runScriptENOEXEC(ctx context.Context, hc HandlerContext, killTimeout time.Duration, path string, args []string) error {
-	b, err := os.ReadFile(path)
+func runScriptENOEXEC(ctx context.Context, hc HandlerContext, killTimeout time.Duration, cmd program) error {
+	b, err := os.ReadFile(absPath(hc.Dir, cmd.path))
 	if err != nil {
-		fmt.Fprintln(hc.Stderr, err)
-		return ExitStatus(126)
+		if pe, ok := errors.AsType[*fs.PathError](err); ok {
+			err = pe.Err
+		}
+		return startError{err}.report(hc, cmd)
 	}
 	// Like Bash, refuse to run the file as a script
 	// if a null byte appears before the first newline.
 	line, _, _ := bytes.Cut(b, []byte("\n"))
 	if bytes.IndexByte(line, 0) >= 0 {
-		fmt.Fprintf(hc.Stderr, "%s%s: cannot execute binary file\n", hc.ErrorPrefix(), args[0])
+		hc.errf("%s: cannot execute binary file: Exec format error\n", cmd.path)
 		return ExitStatus(126)
-	}
-	file, err := newParser().Parse(bytes.NewReader(b), args[0])
-	if err != nil {
-		fmt.Fprintln(hc.Stderr, err)
-		return ExitStatus(2) // like Bash with a syntax error
 	}
 	r, err := New(
 		Dir(hc.Dir),
-		Env(expand.ListEnviron(execEnv(hc.Env)...)),
+		Env(expand.ListEnviron(cmd.env...)),
 		StdIO(hc.Stdin, hc.Stdout, hc.Stderr),
+		ErrorPrefixes(hc.runner.errPrefixes),
 		ExecHandler(DefaultExecHandler(killTimeout)),
 	)
 	if err != nil {
 		return err
 	}
-	r.Params = args[1:]
+	r.Params = cmd.args[1:]
+	r.Reset()
+	r.umask, r.limits = hc.runner.umask, hc.runner.limits
 	r.bgJobs = hc.runner.bgJobs          // its background jobs may outlive it too
 	r.jobsCtx = hc.runner.jobsCtx        // and follow the same context
 	r.holds = hc.runner.inheritedHolds() // and they inherit the caller's files
-	return r.Run(ctx, file)
+	return r.RunScript(ctx, bytes.NewReader(b), cmd.path, func(err error) { fmt.Fprintln(hc.Stderr, err) })
 }
 
 func checkStat(dir, file string, checkExec bool) (string, error) {
@@ -493,18 +459,25 @@ type OpenHandlerFunc func(ctx context.Context, path string, flag int, perm os.Fi
 // For the sake of portability, /dev/null opens NUL on Windows.
 func DefaultOpenHandler() OpenHandlerFunc {
 	return func(ctx context.Context, path string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
-		mc := HandlerCtx(ctx)
-		if runtime.GOOS == "windows" && path == "/dev/null" {
-			path = "NUL"
-			// Note that even though https://go.dev/issue/71752 was resolved for Windows,
-			// the workaround here seems to still be required for Wine as of 10.14.
-			// TODO(mvdan): Why? Is this Wine's fault?
-			flag &^= os.O_TRUNC
-		} else if path != "" && !filepath.IsAbs(path) {
-			path = filepath.Join(mc.Dir, path)
-		}
-		return os.OpenFile(path, flag, perm)
+		return openFile(HandlerCtx(ctx).Dir, path, flag, perm)
 	}
+}
+
+func openFile(dir, path string, flag int, perm os.FileMode) (io.ReadWriteCloser, error) {
+	if runtime.GOOS == "windows" && path == "/dev/null" {
+		path = "NUL"
+		// Note that even though https://go.dev/issue/71752 was resolved for Windows,
+		// the workaround here seems to still be required for Wine as of 10.14.
+		// TODO(mvdan): Why? Is this Wine's fault?
+		flag &^= os.O_TRUNC
+	} else if path != "" && !filepath.IsAbs(path) {
+		path = filepath.Join(dir, path)
+	}
+	f, err := osOpenFile(path, flag, perm)
+	if err != nil {
+		return nil, err // rather than a nil file
+	}
+	return f, nil
 }
 
 // ReadDirHandlerFunc is a handler which reads directories. It is called during
@@ -524,7 +497,7 @@ type ReadDirHandlerFunc2 func(ctx context.Context, path string) ([]fs.DirEntry, 
 // Deprecated: use [DefaultReadDirHandler2], which uses [fs.DirEntry].
 func DefaultReadDirHandler() ReadDirHandlerFunc {
 	return func(ctx context.Context, path string) ([]fs.FileInfo, error) {
-		entries, err := os.ReadDir(path)
+		entries, err := readDir(path)
 		if err != nil {
 			return nil, err
 		}
@@ -544,7 +517,7 @@ func DefaultReadDirHandler() ReadDirHandlerFunc {
 // It uses [os.ReadDir].
 func DefaultReadDirHandler2() ReadDirHandlerFunc2 {
 	return func(ctx context.Context, path string) ([]fs.DirEntry, error) {
-		return os.ReadDir(path)
+		return readDir(path)
 	}
 }
 
@@ -634,13 +607,19 @@ type ProcSubstFile struct {
 	// and its file has been closed.
 	// A non-nil error is printed to the shell's standard error.
 	Cleanup func() error
+
+	// file is the consumer's end if Path is that of a file descriptor, which
+	// the programs started by the shell then need to have.
+	file *os.File
 }
 
 const fifoNamePrefix = "sh-interp-"
 
 // DefaultProcSubstHandler returns the [ProcSubstHandlerFunc] used by default.
-// It creates a named pipe (FIFO) inside the runner's temporary directory
-// via mkfifo(3), to be opened with [os.OpenFile] and removed by cleanup.
+// Like bash, it creates a pipe, whose path is that of a file descriptor. On
+// systems which don't have those, it creates a named pipe (FIFO) inside the
+// runner's temporary directory via mkfifo(3), to be opened with [os.OpenFile]
+// and removed by cleanup.
 // It is not supported on Windows.
 func DefaultProcSubstHandler() ProcSubstHandlerFunc {
 	return func(ctx context.Context, op syntax.ProcOperator) (*ProcSubstFile, error) {
@@ -657,6 +636,9 @@ func DefaultProcSubstHandler() ProcSubstHandlerFunc {
 			return nil, fmt.Errorf("unexpected process substitution operator: %v", op)
 		}
 		r := HandlerCtx(ctx).runner
+		if hasFDPaths() {
+			return r.pipeProcSubst(op)
+		}
 
 		// We can't atomically create a random unused temporary FIFO.
 		// Similar to [os.CreateTemp],
@@ -666,7 +648,7 @@ func DefaultProcSubstHandler() ProcSubstHandlerFunc {
 		try := 0
 		for {
 			path = filepath.Join(r.tempDir, fifoNamePrefix+strconv.FormatUint(mathrand.Uint64(), 16))
-			err := mkfifo(path, 0o666)
+			err := mkfifo(path, 0o600)
 			if err == nil {
 				break
 			}
@@ -677,13 +659,14 @@ func DefaultProcSubstHandler() ProcSubstHandlerFunc {
 				return nil, fmt.Errorf("giving up at creating fifo: %v", err)
 			}
 		}
+		opened := make(chan struct{}) // closed once the subshell opened it
+		var opening sync.Mutex        // held by consumers, to not remove it yet
 		return &ProcSubstFile{
 			Path: path,
 			OpenSubshell: func(ctx context.Context) (io.ReadWriteCloser, error) {
 				// Blocks until the consumer opens the other end.
 				// If it never does, unblock ourselves once ctx is done by
 				// briefly opening both ends, which does not block.
-				opened := make(chan struct{})
 				stop := context.AfterFunc(ctx, func() {
 					if f, err := os.OpenFile(path, os.O_RDWR, 0); err == nil {
 						<-opened
@@ -698,9 +681,27 @@ func DefaultProcSubstHandler() ProcSubstHandlerFunc {
 			OpenConsumer: func(ctx context.Context, flag int) (io.ReadWriteCloser, error) {
 				// A named pipe can only be opened via [os.OpenFile];
 				// a custom [OpenHandlerFunc] would not work with it.
-				return os.OpenFile(path, flag, 0)
+				//
+				// Opening one end blocks until the other is open too, which on
+				// macOS a signal can interrupt after the subshell went ahead.
+				// Having both ends open in the meantime keeps what it writes.
+				opening.Lock()
+				both, err := os.OpenFile(path, os.O_RDWR, 0)
+				if err != nil {
+					opening.Unlock()
+					return nil, err
+				}
+				defer both.Close()
+				f, err := os.OpenFile(path, flag, 0)
+				opening.Unlock()
+				<-opened
+				return f, err
 			},
-			Cleanup: func() error { return os.Remove(path) },
+			Cleanup: func() error {
+				opening.Lock()
+				defer opening.Unlock()
+				return os.Remove(path)
+			},
 		}, nil
 	}
 }
@@ -725,7 +726,9 @@ func (reg *procSubstRegistry) add(psf *ProcSubstFile) {
 // remove unregisters a process substitution.
 func (reg *procSubstRegistry) remove(psf *ProcSubstFile) {
 	reg.mu.Lock()
-	delete(reg.files, psf.Path)
+	if reg.files[psf.Path] == psf { // or else its path is already used again
+		delete(reg.files, psf.Path)
+	}
 	reg.mu.Unlock()
 }
 
@@ -738,26 +741,4 @@ func (reg *procSubstRegistry) lookup(path string) func(ctx context.Context, flag
 		return psf.OpenConsumer
 	}
 	return nil
-}
-
-// lookPathAll returns every executable named file in $PATH, in order, for
-// type -a.
-func lookPathAll(cwd string, env expand.Environ, file string) []string {
-	if strings.ContainsRune(file, '/') {
-		if f, err := findExecutable(cwd, file, pathExts(env)); err == nil {
-			return []string{f}
-		}
-		return nil
-	}
-	var paths []string
-	for _, elem := range filepath.SplitList(env.Get("PATH").String()) {
-		path := filepath.Join(elem, file)
-		if elem == "" || elem == "." {
-			path = "." + string(filepath.Separator) + file
-		}
-		if f, err := findExecutable(cwd, path, pathExts(env)); err == nil {
-			paths = append(paths, f)
-		}
-	}
-	return paths
 }

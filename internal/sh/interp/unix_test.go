@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -259,4 +260,96 @@ func TestBackgroundENOEXEC(t *testing.T) {
 	out, err := os.ReadFile(filepath.Join(dir, "out"))
 	qt.Assert(t, qt.IsNil(err))
 	qt.Assert(t, qt.Equals(string(out), "late\n"))
+}
+
+// TestReadTerminal checks that the read builtin reads single characters from a
+// terminal, rather than only once there is an entire line, and that it stops
+// waiting for them after a timeout. Bash prints the same.
+func TestReadTerminal(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct{ in, typed, want string }{
+		{`read -n1 x; echo "[$x]"`, "a", "a[a]"},
+		{`read -s -n1 x; echo "[$x]"`, "a", "[a]"},
+		{`read -s x; echo "[$x]"; read y; echo "[$y]"`, "a\nb\n", "[a]b[b]"},
+		{`read -d : x; echo "[$x]"`, "ab:", "ab:[ab]"},
+		{`read -s -t 0.2 x; echo "$? [$x]"`, "", "142 []"},
+		{`read -t 0; echo $?; read -t 0.2 x; echo "$?"`, "", "1142"},
+		{`mapfile -n 1 -d b x; read y; echo "[$x][$y]"`, "abc\n", "abc[ab][c]"}, // not "c" ahead
+		{`while read -n1 x; do [ $x = q ] && break; echo "<$x>"; done`, "abq", "a<a>b<b>q"},
+	} {
+		t.Run(test.in, func(t *testing.T) {
+			t.Parallel()
+			primary, secondary, err := ptytest.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer primary.Close()
+			defer secondary.Close()
+			r, err := interp.New(interp.StdIO(secondary, secondary, secondary))
+			if err != nil {
+				t.Fatal(err)
+			}
+			done := make(chan error, 1)
+			go func() { done <- r.Run(t.Context(), parse(t, nil, test.in+"; echo end")) }()
+			var got strings.Builder
+			var wait sync.WaitGroup
+			wait.Go(func() {
+				buf := make([]byte, 100)
+				for !strings.Contains(got.String(), "end") {
+					n, err := primary.Read(buf)
+					if err != nil {
+						return
+					}
+					got.Write(buf[:n])
+				}
+			})
+			for _, c := range test.typed {
+				time.Sleep(100 * time.Millisecond) // for read to be waiting
+				primary.WriteString(string(c))
+			}
+			select {
+			case <-done:
+			case <-time.After(20 * time.Second):
+				t.Fatal("still reading")
+			}
+			wait.Wait()
+			text := strings.NewReplacer("\r", "", "\n", "").Replace(got.String())
+			if text != test.want+"end" {
+				t.Errorf("wrong output in %q:\nwant: %q\ngot:  %q", test.in, test.want+"end", text)
+			}
+		})
+	}
+}
+
+// TestProcSubstInterrupted checks that no input is lost when a signal, such as
+// for a program that exits, interrupts opening a process substitution. It only
+// happens to about one in a hundred of them on macOS, so try it often.
+func TestProcSubstInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	var programs, shells sync.WaitGroup
+	for range 4 {
+		programs.Go(func() {
+			for ctx.Err() == nil {
+				exec.Command("true").Run()
+			}
+		})
+	}
+	const src = `{ read x; read y; } < <(printf '%s\n' 1 2 3); echo $x$y; echo 3 > >(read z; echo $z); wait`
+	for range 8 {
+		shells.Go(func() {
+			for range 100 {
+				var out strings.Builder
+				r, err := interp.New(interp.StdIO(nil, &out, &out))
+				if err == nil {
+					err = r.Run(ctx, parse(t, nil, src))
+				}
+				if got := out.String(); err != nil || got != "12\n3\n" {
+					t.Errorf("wrong output: %q, error: %v", got, err)
+				}
+			}
+		})
+	}
+	shells.Wait()
+	cancel()
+	programs.Wait()
 }

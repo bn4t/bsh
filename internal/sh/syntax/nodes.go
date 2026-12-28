@@ -725,6 +725,7 @@ type CmdSubst struct {
 	Backquotes bool // deprecated `foo`
 	TempFile   bool // mksh's ${ foo;}
 	ReplyVar   bool // mksh's ${|foo;}
+	Aliased    bool // with Backquotes: aliases were expanded in it; see [Aliases]
 }
 
 func (c *CmdSubst) Pos() Pos { return c.Left }
@@ -1138,6 +1139,7 @@ func (a *ArrayExpr) End() Pos { return posAddCol(a.Rparen, 1) }
 // Value can be nil; for example, declare -A x=([index]=).
 // Finally, neither can be nil; for example, declare -A x=([index]=value)
 type ArrayElem struct {
+	Append   bool // [index]+=value
 	Index    ArithmExpr
 	Value    *Word
 	Comments []Comment
@@ -1153,6 +1155,9 @@ func (a *ArrayElem) Pos() Pos {
 func (a *ArrayElem) End() Pos {
 	if a.Value != nil {
 		return a.Value.End()
+	}
+	if a.Append {
+		return posAddCol(a.Index.End(), len("]+="))
 	}
 	return posAddCol(a.Index.End(), len("]="))
 }

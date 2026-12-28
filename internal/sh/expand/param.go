@@ -265,10 +265,12 @@ func (e *expander) lookupParam(pe *syntax.ParamExp, name string, index syntax.Ar
 	case "*":
 		p.index = indexStar
 	case "LINENO":
-		// This is the only parameter expansion that the environment
-		// interface cannot satisfy.
-		line := uint64(pe.Pos().Line())
-		p.vr = Variable{Set: true, Kind: String, Str: strconv.FormatUint(line, 10)}
+		// The environment may know the line of the current command, which is
+		// not necessarily that of the expansion.
+		if p.vr = e.Env.Get(name); !p.vr.IsSet() {
+			line := uint64(pe.Pos().Line())
+			p.vr = Variable{Set: true, Kind: String, Str: strconv.FormatUint(line, 10)}
+		}
 	}
 	if p.vr.Kind == Unknown {
 		p.vr = e.Env.Get(name)
@@ -364,8 +366,12 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 	// "*" expansions like ${*}, ${arr[*]}, or ${!prefix*} join their
 	// elements with the first IFS character; others use a space.
 	star := nodeLit(index) == "*" || pe.Names == syntax.NamesPrefix
+	if e.assignment && !star && assignJoinsIFS(pe, quoted) {
+		star = e.ifs() != ""
+	}
 	join := func(elems []string) (string, error) { return e.joinElems(elems, star) }
-	if e.NoUnset && !vr.IsSet() && !overridingUnset(pe) {
+	list := !pe.Length && (listIndex(index) || namesExp(pe))
+	if e.NoUnset && !vr.IsSet() && !list && !overridingUnset(pe) {
 		return "", UnsetParameterError{
 			Node:    pe,
 			Message: "unbound variable",
@@ -389,10 +395,11 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 			if err != nil {
 				return "", err
 			}
-			if _, ok := internal.IndexedAbs(vr.List, vr.Indexes, i); !ok {
+			abs, ok := internal.IndexedAbs(vr.List, vr.Indexes, i)
+			if !ok {
 				return "", internal.Fatalf("[%d]: bad array subscript", i)
 			}
-			str, set = vr.indexedVal(i)
+			str, set = vr.indexedVal(abs)
 		} else if str, set, err = e.varInd(name, vr, index); err != nil {
 			return "", err
 		}
@@ -413,22 +420,13 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 	case pe.Length:
 		n := len(elems)
 		if !listIndex(index) {
-			n = utf8.RuneCountInString(str)
+			n = e.chars.Count(str)
+		} else if !isList && !set {
+			n = 0 // declared without a value
 		}
 		return strconv.Itoa(n), nil
 	case namesExp(pe):
-		var strs []string
-		switch {
-		case pe.Names != 0:
-			strs = e.namesByPrefix(pe.Param.Value)
-		case vr.Kind == Indexed:
-			strs = vr.indexedKeys()
-		case vr.Kind == Associative:
-			strs = vr.assocKeys()
-		case vr.IsSet():
-			strs = []string{"0"}
-		}
-		return join(strs)
+		return join(e.listNames(pe, vr))
 	case pe.Slice != nil:
 		if !isList {
 			if !set {
@@ -437,17 +435,32 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 			return e.sliceString(pe, str)
 		} // else, elems are already sliced
 	case pe.Repl != nil:
+		if !isList && !set {
+			return "", nil // even if the pattern matches an empty string
+		}
 		elems, err := e.replaceElems(pe.Repl, elems)
 		if err != nil {
 			return "", err
 		}
 		return join(elems)
 	case pe.Exp != nil:
+		op := pe.Exp.Op
+		if overridingUnset(pe) {
+			// The word may have effects, so only expand it if it's used.
+			null := e.joinsNull(elems, star)
+			unused := testParamOp(op, set, null) == testKeep
+			if op == syntax.AssignUnset || op == syntax.AssignUnsetOrNull {
+				unused = !null || op == syntax.AssignUnset && set
+			}
+			if unused {
+				break
+			}
+		}
 		arg, err := e.expArg(pe.Exp, quoted)
 		if err != nil {
 			return "", err
 		}
-		switch op := pe.Exp.Op; op {
+		switch op {
 		case syntax.AlternateUnset, syntax.AlternateUnsetOrNull,
 			syntax.DefaultUnset, syntax.DefaultUnsetOrNull,
 			syntax.ErrorUnset, syntax.ErrorUnsetOrNull:
@@ -469,6 +482,10 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 			if e.joinsNull(elems, star) {
 				if err := e.assignElem(name, vr, index, arg); err != nil {
 					return "", err
+				}
+				if index == nil && (vr.Integer || vr.Lower || vr.Upper) {
+					// Like Bash, the result is what was assigned.
+					return e.Env.Get(name).String(), nil
 				}
 				return arg, nil
 			}
@@ -500,6 +517,27 @@ func (e *expander) paramExpResolved(pe *syntax.ParamExp, p param, quoted bool) (
 	return str, nil
 }
 
+// assignJoinsIFS reports whether the value of an assignment like x=${a[@]#b}
+// joins the elements like "*" does, which in Bash depends on the operator.
+func assignJoinsIFS(pe *syntax.ParamExp, quoted bool) bool {
+	if pe.Exp != nil {
+		switch pe.Exp.Op {
+		case syntax.RemSmallPrefix, syntax.RemLargePrefix, syntax.RemSmallSuffix, syntax.RemLargeSuffix, syntax.OtherParamOps:
+			return true
+		}
+		return quoted && !overridingUnset(pe)
+	}
+	return pe.Names != 0 || quoted && (pe.Slice != nil || pe.Repl != nil || pe.Excl)
+}
+
+// extGlobMode returns the mode for patterns in expansions.
+func extGlobMode(extGlob bool) pattern.Mode {
+	if extGlob {
+		return pattern.ExtendedOperators
+	}
+	return 0
+}
+
 func removePattern(str, pat string, fromEnd, shortest, extGlob bool) string {
 	if simple, ok := pattern.ParseSimple(pat); ok {
 		trim := simple.TrimPrefix
@@ -510,37 +548,11 @@ func removePattern(str, pat string, fromEnd, shortest, extGlob bool) string {
 			return res
 		}
 	}
-	var mode pattern.Mode
-	if shortest {
-		mode |= pattern.Shortest
+	p := internal.CompilePattern(pat, extGlobMode(extGlob))
+	if fromEnd {
+		return str[:len(str)-max(p.Suffix(str, shortest), 0)]
 	}
-	if extGlob {
-		mode |= pattern.ExtendedOperators
-	}
-	expr, err := pattern.Regexp(pat, mode)
-	if err != nil {
-		return str
-	}
-	switch {
-	case fromEnd && shortest:
-		// use .* to get the right-most shortest match
-		expr = "(?s:.*)(" + expr + ")$"
-	case fromEnd:
-		// simple suffix
-		expr = "(" + expr + ")$"
-	default:
-		// simple prefix
-		expr = "^(" + expr + ")"
-	}
-	rx, err := internal.CompileRegexp(expr)
-	if err != nil {
-		return str
-	}
-	if loc := rx.FindStringSubmatchIndex(str); loc != nil {
-		// remove the original pattern (the submatch)
-		str = str[:loc[2]] + str[loc[3]:]
-	}
-	return str
+	return str[max(p.Prefix(str, shortest), 0):]
 }
 
 // The helpers below never modify elems in place, as it may alias a
@@ -574,25 +586,21 @@ func (e *expander) paramOp(op string, p param, str string, set bool) (string, er
 		if !set {
 			return "", nil // like Bash, an unset value is not quoted
 		}
-		if strings.ContainsFunc(str, func(r rune) bool { return r < 0x20 || r == 0x7f }) {
-			return syntax.Quote(str, syntax.LangBash)
+		str = strings.ReplaceAll(str, "\x00", "") // which Bash can't have in strings
+		if NeedsAnsiCQuote(str) {
+			return string(AppendAnsiCQuote(nil, str)), nil
 		}
 		return "'" + strings.ReplaceAll(str, "'", `'\''`) + "'", nil
 	case "E":
 		return e.ansiCQuoted(str), nil
 	case "P":
-		// TODO: implement prompt expansion (\u, \h, \w, etc.).
-		return str, nil
+		return e.prompt(str)
 	case "U":
-		return strings.ToUpper(str), nil
+		return convertCase(syntax.UpperAll, str, nil), nil
 	case "u":
-		rs := []rune(str)
-		if len(rs) > 0 {
-			rs[0] = unicode.ToUpper(rs[0])
-		}
-		return string(rs), nil
+		return convertCase(syntax.UpperFirst, str, nil), nil
 	case "L":
-		return strings.ToLower(str), nil
+		return convertCase(syntax.LowerAll, str, nil), nil
 	case "a", "A":
 		if specialParam(p.name) {
 			// Like Bash; these have no attributes.
@@ -632,7 +640,9 @@ func (e *expander) listParamOp(op string, p param, elems []string, join bool) ([
 		if len(elems) == 0 {
 			return []string{}, nil
 		}
-		quoted, err := quoteElems(elems)
+		quoted, err := mapElems(elems, func(elem string) (string, error) {
+			return e.paramOp("Q", p, elem, true)
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -650,11 +660,14 @@ func (e *expander) listParamOp(op string, p param, elems []string, join bool) ([
 		return arrayPairs(p.vr), nil
 	case op == "K" && !positional:
 		// One word with the keys and quoted values.
-		pairs, err := quoteElems(arrayPairs(p.vr))
-		if err != nil || len(pairs) == 0 {
-			return pairs, err
+		if words = arrayPairs(p.vr); len(words) == 0 {
+			return words, nil
 		}
-		words, join = pairs, true
+		quotePairs(p.vr, words)
+		if p.vr.Kind == Associative {
+			words = append(words, "") // for a space at the end, like bash
+		}
+		join = true
 	default:
 		return mapElems(elems, func(elem string) (string, error) {
 			return e.paramOp(op, p, elem, true)
@@ -682,26 +695,50 @@ func arrayPairs(vr Variable) []string {
 	return pairs
 }
 
-// arrayAssign returns a list like ([0]=x [1]=y) which recreates an array.
+// arrayAssign returns a list like ([0]="x" [1]="y") which recreates an array.
 func arrayAssign(vr Variable) (string, error) {
-	quoted, err := quoteElems(arrayPairs(vr))
-	if err != nil {
-		return "", err
+	pairs := arrayPairs(vr)
+	quotePairs(vr, pairs)
+	elems := make([]string, 0, len(pairs)/2+1)
+	for i := 0; i < len(pairs); i += 2 {
+		elems = append(elems, "["+pairs[i]+"]="+pairs[i+1])
 	}
-	elems := make([]string, 0, len(quoted)/2)
-	for i := 0; i < len(quoted); i += 2 {
-		elems = append(elems, "["+quoted[i]+"]="+quoted[i+1])
+	if vr.Kind == Associative && len(elems) > 0 {
+		elems = append(elems, "") // for a space at the end, like bash
 	}
 	joined, err := joinLimited(elems, " ")
 	return "(" + joined + ")", err
 }
 
-// quoteElems quotes each element as a single Bash word.
-func quoteElems(elems []string) ([]string, error) {
-	return mapElems(elems, func(elem string) (string, error) {
-		return syntax.Quote(elem, syntax.LangBash)
+// quotePairs quotes the results of [arrayPairs] like bash's declare -p.
+func quotePairs(vr Variable, pairs []string) {
+	for i, str := range pairs {
+		if i%2 == 1 || vr.Kind == Associative && !plainKey(str) {
+			pairs[i] = dblQuote(str)
+		}
+	}
+}
+
+// plainKey reports whether the key of an associative array needs no quotes.
+func plainKey(key string) bool {
+	return key != "" && key != "@" && key != "*" && !strings.ContainsFunc(key, func(r rune) bool {
+		return r <= ' ' || r >= 0x7f || strings.ContainsRune("\"$`'\\|&;()<>!{}*[]?^#~=,", r)
 	})
 }
+
+// dblQuote quotes a string with double quotes, or $'...' if it has characters
+// which can't be printed.
+func dblQuote(str string) string {
+	if NeedsAnsiCQuote(str) {
+		return string(AppendAnsiCQuote(nil, str))
+	}
+	if strings.ContainsAny(str, "\\\"$`") {
+		str = dblQuoter.Replace(str)
+	}
+	return `"` + str + `"`
+}
+
+var dblQuoter = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "$", `\$`, "`", "\\`")
 
 // expArg expands the operand of a parameter expansion operator, such as
 // the word in ${x:-word} or the pattern in ${x#pattern}. Like in Bash, when
@@ -720,7 +757,7 @@ func (e *expander) expArg(exp *syntax.Expansion, quoted bool) (string, error) {
 	if !quoted || exp.Word == nil {
 		return e.literal(exp.Word)
 	}
-	field, err := e.wordField(exp.Word.Parts, quoteDouble, false)
+	field, err := e.wordField(exp.Word.Parts, quoteOperand, false)
 	if err != nil {
 		return "", err
 	}
@@ -729,64 +766,152 @@ func (e *expander) expArg(exp *syntax.Expansion, quoted bool) (string, error) {
 
 // replaceElems applies a ${var/pattern/repl} replacement to each element.
 func (e *expander) replaceElems(repl *syntax.Replace, elems []string) ([]string, error) {
+	rp, err := e.replacer(repl)
+	if err != nil || rp == nil {
+		return elems, err
+	}
+	with, err := e.replacement(repl.With)
+	if err != nil {
+		return nil, err
+	}
+	return mapElems(elems, func(elem string) (string, error) { return rp.replace(elem, with) })
+}
+
+// Replacer implements ${var/pattern/string}.
+type Replacer struct {
+	lit    string // what to replace, unless there is a pattern
+	pat    *pattern.Pattern
+	star   bool // whether the pattern starts with "*"
+	anchor byte // '#' or '%' if only the start or end is replaced
+	all    bool
+}
+
+// replacer expands the pattern of ${var/pattern/string}. The result is nil if
+// it never replaces anything.
+func (e *expander) replacer(repl *syntax.Replace) (*Replacer, error) {
 	if repl.Orig == nil {
-		return elems, nil // nothing to replace
+		return nil, nil
 	}
 	field, err := e.wordField(repl.Orig.Parts, quoteNone, false)
 	if err != nil {
 		return nil, err
 	}
+	rp := &Replacer{all: repl.All}
 	// Only a single replacement may be anchored; with //, Bash treats
 	// a leading '#' or '%' as part of the pattern.
-	var anchor byte
 	if !repl.All {
-		anchor = cutAnchor(field)
+		rp.anchor = cutAnchor(field)
 	}
 	orig, err := e.patternField(field)
 	if err != nil {
 		return nil, err
 	}
-	if orig == "" && anchor == 0 {
-		return elems, nil // nothing to replace
+	if orig == "" && rp.anchor == 0 {
+		return nil, nil
 	}
-	with, err := e.literal(repl.With)
+	mode := extGlobMode(e.ExtGlob)
+	if e.NoCaseMatch {
+		mode |= pattern.NoGlobCase
+	} else if simple, ok := pattern.ParseSimple(orig); ok {
+		if rp.lit, ok = simple.Literal(); ok {
+			return rp, nil
+		}
+	}
+	rp.pat, rp.star = internal.CompilePattern(orig, mode), strings.HasPrefix(orig, "*")
+	if !rp.pat.Replaces() {
+		return nil, nil
+	}
+	return rp, nil
+}
+
+// replace replaces what the pattern matches in str, given the parts of the new
+// string around each place which stands for the matching text.
+func (rp *Replacer) replace(str string, with []string) (string, error) {
+	if rp.pat == nil {
+		return replaceLiteral(str, rp.lit, strings.Join(with, rp.lit), rp.anchor, rp.all)
+	}
+	if str == "" && !rp.star && rp.anchor != '%' {
+		return "", nil // like in Bash, even for a pattern like ?(x)
+	}
+	switch rp.anchor {
+	case '#':
+		if n := rp.pat.Prefix(str, false); n >= 0 {
+			return strings.Join(with, str[:n]) + str[n:], nil
+		}
+		return str, nil
+	case '%':
+		if n := rp.pat.Suffix(str, false); n >= 0 {
+			rest, match := str[:len(str)-n], str[len(str)-n:]
+			return rest + strings.Join(with, match), nil
+		}
+		return str, nil
+	}
+	var sb strings.Builder
+	last := 0 // the end of the previous match
+	rp.pat.Each(str, func(start, end int) bool {
+		if sb.Len() == 0 && rp.all {
+			sb.Grow(len(str))
+		}
+		sb.WriteString(str[last:start])
+		for i, s := range with {
+			if i > 0 {
+				sb.WriteString(str[start:end])
+			}
+			sb.WriteString(s)
+		}
+		last = end
+		return rp.all && sb.Len() <= internal.MaxExpandSize
+	})
+	if sb.Len()+len(str)-last > internal.MaxExpandSize {
+		return "", errTooLarge
+	}
+	if last == 0 && sb.Len() == 0 {
+		return str, nil
+	}
+	sb.WriteString(str[last:])
+	return sb.String(), nil
+}
+
+// replacement expands the string in ${var/pattern/string} into the parts
+// around each unquoted "&", which stands for the text that the pattern matched.
+func (e *expander) replacement(word *syntax.Word) ([]string, error) {
+	if word == nil {
+		return []string{""}, nil
+	}
+	if !e.PatsubReplacement {
+		str, err := e.literal(word)
+		return []string{str}, err
+	}
+	field, err := e.wordField(word.Parts, quoteNone, false)
 	if err != nil {
 		return nil, err
 	}
-	if simple, ok := pattern.ParseSimple(orig); ok {
-		if lit, ok := simple.Literal(); ok {
-			return mapElems(elems, func(elem string) (string, error) {
-				return replaceLiteral(elem, lit, with, anchor, repl.All)
-			})
+	if !slices.ContainsFunc(field, func(part fieldPart) bool {
+		return part.quote == quoteNone && strings.ContainsAny(part.val, `&\`)
+	}) {
+		str, err := e.fieldJoin(field)
+		return []string{str}, err
+	}
+	var with []string
+	var sb strings.Builder
+	for _, part := range field {
+		if part.quote != quoteNone {
+			sb.WriteString(part.val)
+			continue
+		}
+		for i := 0; i < len(part.val); i++ {
+			switch c := part.val[i]; {
+			case c == '&':
+				with = append(with, sb.String())
+				sb.Reset()
+				continue
+			case c == '\\' && i+1 < len(part.val) && (part.val[i+1] == '&' || part.val[i+1] == '\\'):
+				i++
+			}
+			sb.WriteByte(part.val[i])
 		}
 	}
-	rx := compilePattern(orig, anchor, e.ExtGlob)
-	if rx == nil {
-		return elems, nil
-	}
-	// Stop replacing once the replacements alone would not fit,
-	// before mapElems checks the results in total.
-	left := internal.MaxExpandSize
-	return mapElems(elems, func(elem string) (string, error) {
-		if !repl.All {
-			if loc := rx.FindStringIndex(elem); loc != nil {
-				elem = elem[:loc[0]] + with + elem[loc[1]:]
-			}
-			return elem, nil
-		}
-		elem = rx.ReplaceAllStringFunc(elem, func(string) string {
-			if len(with) > left {
-				left = -1 // stop for good
-				return ""
-			}
-			left -= len(with)
-			return with
-		})
-		if left < 0 {
-			return "", errTooLarge
-		}
-		return elem, nil
-	})
+	return append(with, sb.String()), nil
 }
 
 // replaceLiteral replaces lit with another string, in all places or else in
@@ -864,33 +989,66 @@ func mapElems(elems []string, fn func(string) (string, error)) ([]string, error)
 
 // caseConvElems applies a case conversion operator to each element.
 func (e *expander) caseConvElems(op syntax.ParExpOperator, arg string, elems []string) ([]string, error) {
-	caseFunc := unicode.ToLower
-	if op == syntax.UpperFirst || op == syntax.UpperAll {
-		caseFunc = unicode.ToUpper
-	}
-	all := op == syntax.UpperAll || op == syntax.LowerAll
-
-	// An empty pattern matches any character, like '?'.
-	match := func(string) bool { return true }
-	if arg != "" {
-		rx := compilePattern(arg, 0, e.ExtGlob)
-		if rx == nil {
-			return elems, nil
-		}
-		match = rx.MatchString
+	var p *pattern.Pattern
+	if arg != "" { // an empty pattern matches any character, like '?'
+		p = internal.CompilePattern(arg, extGlobMode(e.ExtGlob))
 	}
 	return mapElems(elems, func(elem string) (string, error) {
-		rs := []rune(elem)
-		for ri, r := range rs {
-			if match(string(r)) {
-				rs[ri] = caseFunc(r)
-			}
-			if !all {
-				break // only the first character is considered
-			}
-		}
-		return string(rs), nil
+		return convertCase(op, elem, p), nil
 	})
+}
+
+// convertCase applies a case conversion operator to the characters which
+// match the pattern, if any.
+func convertCase(op syntax.ParExpOperator, str string, p *pattern.Pattern) string {
+	upper := op == syntax.UpperFirst || op == syntax.UpperAll
+	all := op == syntax.UpperAll || op == syntax.LowerAll
+	convert := func(r rune) rune {
+		switch {
+		case r < utf8.RuneSelf:
+			if upper && 'a' <= r && r <= 'z' {
+				return r - ('a' - 'A')
+			} else if !upper && 'A' <= r && r <= 'Z' {
+				return r + ('a' - 'A')
+			}
+			return r
+		case upper:
+			return unicode.ToUpper(r)
+		default:
+			return unicode.ToLower(r)
+		}
+	}
+	// The string often stays the same, at least up to some character.
+	start, size := 0, 0
+	var r, to rune
+	for ; start < len(str); start += size {
+		r, size = utf8.DecodeRuneInString(str[start:])
+		if to = convert(r); to != r && (p == nil || p.Match(str[start:start+size])) {
+			break
+		}
+		if !all {
+			return str // only the first character is considered
+		}
+	}
+	if start == len(str) {
+		return str
+	}
+	buf := make([]byte, 0, len(str)+utf8.UTFMax)
+	buf = append(buf, str[:start]...)
+	buf = utf8.AppendRune(buf, to)
+	start += size
+	if !all {
+		return string(append(buf, str[start:]...))
+	}
+	for ; start < len(str); start += size {
+		r, size = utf8.DecodeRuneInString(str[start:])
+		if to = convert(r); to != r && (p == nil || p.Match(str[start:start+size])) {
+			buf = utf8.AppendRune(buf, to)
+		} else {
+			buf = append(buf, str[start:start+size]...) // maybe not valid UTF-8
+		}
+	}
+	return string(buf)
 }
 
 // varInd expands an indexed variable expansion like ${a[i]}, also reporting
@@ -969,19 +1127,19 @@ func (e *expander) assignElem(name string, vr Variable, idx syntax.ArithmExpr, v
 	if _, ok := e.Env.(WriteEnviron); !ok {
 		return fmt.Errorf("environment is read-only")
 	}
-	arrayWise := idx != nil && listIndex(idx)
-	if arrayWise {
-		// ${a[@]=val} assigns the element at index zero.
-		idx = nil
+	if listIndex(idx) && vr.Kind != Associative {
+		return internal.Fatalf("%s[%s]: bad array subscript", name, nodeLit(idx))
 	}
-	if idx == nil && !arrayWise && vr.Kind != Indexed && vr.Kind != Associative {
+	if idx == nil && vr.Kind != Indexed && vr.Kind != Associative {
 		// A plain scalar assignment like ${x=val}.
 		return e.envSet(name, val)
 	}
 	i, key := 0, "0"
 	if idx != nil {
 		var err error
-		if vr.Kind == Associative {
+		if listIndex(idx) {
+			key = nodeLit(idx) // an actual key here
+		} else if vr.Kind == Associative {
 			key, err = e.assocKey(idx)
 		} else {
 			i, err = e.subscript(idx)
@@ -1052,7 +1210,7 @@ func (e *expander) setElem(name string, vr Variable, i int, key, val string) err
 // sliceString applies ${var:offset:length} slicing to a single value,
 // in characters rather than bytes.
 func (e *expander) sliceString(pe *syntax.ParamExp, str string) (string, error) {
-	rs := []rune(str)
+	size := e.chars.Count(str)
 	offset := 0
 	if pe.Slice.Offset != nil {
 		n, err := e.arithmExp(sliceName(pe), pe.Slice.Offset)
@@ -1060,26 +1218,26 @@ func (e *expander) sliceString(pe *syntax.ParamExp, str string) (string, error) 
 			return "", err
 		}
 		if n < 0 {
-			n += len(rs)
+			n += size
 		}
-		if n < 0 || n > len(rs) {
+		if n < 0 || n > size {
 			return "", nil // like Bash, the length is not evaluated
 		}
 		offset = n
 	}
-	end := len(rs)
+	end := size
 	if pe.Slice.Length != nil {
 		n, err := e.arithmExp(sliceName(pe), pe.Slice.Length)
 		if err != nil {
 			return "", err
 		}
 		if n >= 0 {
-			end = offset + min(n, len(rs)-offset)
+			end = offset + min(n, size-offset)
 		} else if end += n; end < offset {
 			return "", negativeSliceError(n)
 		}
 	}
-	return string(rs[offset:end]), nil
+	return e.chars.Slice(str, offset, end), nil
 }
 
 // sliceName returns the parameter of a slice like ${a[@]:1}, as errors show it.

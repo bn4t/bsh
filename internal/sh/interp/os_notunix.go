@@ -8,6 +8,8 @@ package interp
 import (
 	"context"
 	"fmt"
+	"io"
+	"io/fs"
 
 	"github.com/bn4t/bsh/internal/sh/syntax"
 )
@@ -38,13 +40,29 @@ func defaultAccess(ctx context.Context, path string, mode AccessMode) error {
 	return nil
 }
 
+// osFileTest leaves all tests to the stat and access handlers.
+func osFileTest(op syntax.UnTestOperator, path string) (res, ok bool) { return false, false }
+
 // unTestOwnOrGrp panics. Under Unix, it implements the -O and -G unary tests,
 // but under Windows, it's unclear how to implement those tests, since Windows
 // doesn't have the concept of a file owner, just ACLs, and it's unclear how
 // to map the one to the other.
-func (r *Runner) unTestOwnOrGrp(ctx context.Context, op syntax.UnTestOperator, x string) bool {
+func (r *Runner) unTestOwnOrGrp(op syntax.UnTestOperator, info fs.FileInfo) bool {
 	r.errf("unsupported unary test op: %v\n", op)
 	return false
+}
+
+// docFile returns a file to read a here-document from, for programs.
+func docFile(doc string) (f stdinFile, written bool, err error) {
+	pr, pw, err := newPipe()
+	if err != nil {
+		return nil, false, err
+	}
+	go func() {
+		io.WriteString(pw, doc)
+		pw.Close()
+	}()
+	return pr, false, nil
 }
 
 // waitStatus is a no-op on plan9 and windows.
@@ -52,9 +70,3 @@ type waitStatus struct{}
 
 // isENOEXEC is a no-op on plan9 and windows.
 func isENOEXEC(err error) bool { return false }
-
-// isETXTBSY is a no-op on plan9 and windows.
-func isETXTBSY(err error) bool { return false }
-
-func (waitStatus) Signaled() bool { return false }
-func (waitStatus) Signal() int    { return 0 }

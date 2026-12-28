@@ -6,6 +6,7 @@ package syntax
 import (
 	"bytes"
 	"io"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -56,14 +57,6 @@ func letMetaRune(r rune) bool {
 	return false
 }
 
-func bquoteEscaped(b byte) bool {
-	switch b {
-	case '$', '`', '\\':
-		return true
-	}
-	return false
-}
-
 func dquoteEscaped(b byte) bool {
 	switch b {
 	case '$', '`', '"', '\\':
@@ -71,6 +64,41 @@ func dquoteEscaped(b byte) bool {
 	}
 	return false
 }
+
+// The contexts in which a byte is plain, meaning that it's part of a literal
+// and needs no further attention; see [Parser.skipPlain].
+const (
+	plainNone    uint8 = 1 << iota // unquoted words
+	plainOther                     // other words, such as in arithmetic
+	plainDquote                    // double quotes
+	plainHdoc                      // here-documents
+	plainSquote                    // single quotes
+	plainComment                   // comments
+)
+
+var plainBytes = func() (table [256]uint8) {
+	for b := range table {
+		table[b] = plainNone | plainOther | plainDquote | plainHdoc | plainSquote | plainComment
+	}
+	for _, special := range []struct {
+		context uint8
+		bytes   string
+	}{
+		{plainNone, " \t&|;()\\><`\"'$?*+@!=}{[#"},
+		{plainOther, " \t&|;()\\><`\"'$?*+@!=}{[#]/:%^,~.-"},
+		{plainDquote, "\\`\"$"},
+		{plainHdoc, "\\`$"},
+		{plainSquote, "\\`'"},
+		{plainComment, "\\`"},
+	} {
+		// The lexer counts lines and drops null bytes and
+		// carriage returns before newlines everywhere.
+		for _, b := range []byte(special.bytes + "\n\r\x00") {
+			table[b] &^= special.context
+		}
+	}
+	return table
+}()
 
 // Sentinel rune values used by [Parser.rune]. They are above [utf8.MaxRune]
 // so that they can never collide with runes decoded from the input.
@@ -83,14 +111,21 @@ func (p *Parser) rune() rune {
 	if p.r == '\n' || p.r == escNewl {
 		// p.r instead of b so that newline
 		// character positions don't have col 0.
-		p.line++
+		if p.offs+int64(p.bsp) > p.aliasEnd { // not in the text of an alias
+			p.line++
+		}
 		p.col = 0
 	}
 	// TODO: an escaped "\r\n" has a width of 2,
 	// so the line following it starts at column 2.
 	p.col += int64(p.w)
-	bquotes := 0
+	levels, dropped := 0, 0 // for the backslashes before a backquote
 retry:
+	if p.bsp >= uint(len(p.bs)) && p.inLit && p.litLen() > bufSize {
+		// Don't have fill copy the start of a long literal again and again,
+		// as the script on standard input is read one line at a time.
+		p.litCut(0)
+	}
 	if p.bsp >= uint(len(p.bs)) && p.fill() == 0 {
 		// Necessary for the last position to be correct,
 		// even if the buffer kept consumed bytes when a peek hit EOF.
@@ -105,37 +140,65 @@ retry:
 		switch b {
 		case '\x00':
 			// Ignore null bytes while parsing, like bash.
+			p.litCut(1)
 			p.col++
 			goto retry
 		case '\r':
 			if p.peek() == '\n' { // \r\n turns into \n
+				p.litCut(1)
 				p.col++
 				goto retry
 			}
 		case '\\':
-			if p.r == '\\' {
-			} else if p.peek() == '\n' {
-				return p.escapedNewline(1, bquotes)
-			} else if p1, p2 := p.peekTwo(); p1 == '\r' && p2 == '\n' { // \\\r\n turns into \\\n
-				return p.escapedNewline(2, bquotes)
+			if p.plainBs > 0 {
+				if p.plainBs--; p.plainBs == 0 && p.lastBsNewl {
+					return p.escapedNewline(0)
+				}
+				break
 			}
-			// TODO: why is this necessary to ensure correct position info?
-			p.readEOF = false
-			if p.openBquotes > 0 && p.bsp < uint(len(p.bs)) &&
-				((bquotes < p.openBquotes && bquoteEscaped(p.bs[p.bsp])) ||
-					// Backquotes within double quotes also escape double quotes.
-					(bquotes < p.openBquoteDbls && p.bs[p.bsp] == '"')) {
+			// Look at a run of backslashes as a whole, as each escapes the next.
+			run := 1
+			for p.peekAt(run-1) == '\\' {
+				run++
+			}
+			next := p.peekAt(run - 1)
+			newl := next == '\n' || next == '\r' && p.peekAt(run) == '\n'
+			left := run
+			if p.bquoteNewl = p.openBquotes > 0 && newl && run%2 == 1; p.bquoteNewl {
+				left-- // the last one goes along with the newline, before all else
+			}
+			for ; levels < p.openBquotes && left > 0; levels++ {
 				// We turn backquote command substitutions into $(),
 				// so we remove the extra backslashes needed by the backquotes.
-				bquotes++
-				p.col++
-				goto retry
+				odd := left % 2
+				left /= 2
+				// Backquotes within double quotes also escape double quotes.
+				if next != '$' && next != '`' && (next != '"' || p.bquoteDbls&(1<<levels) == 0) {
+					left += odd
+				}
+			}
+			if p.bquoteNewl {
+				left++
+			}
+			if dropped = run - left; dropped > 0 {
+				p.litCut(1)
+				p.col += int64(dropped)
+				if left == 0 {
+					p.bsp += uint(dropped - 1)
+					goto retry
+				}
+				p.bsp += uint(dropped)
+			}
+			p.plainBs = left - 1
+			p.lastBsNewl = newl && (left%2 == 1 || p.bquoteNewl)
+			if left == 1 && p.lastBsNewl {
+				return p.escapedNewline(dropped)
 			}
 		}
 		if b == '`' {
-			p.lastBquoteEsc = bquotes
+			p.lastBquoteEsc, p.lastBquoteLen = levels, dropped
 		}
-		if p.litBs != nil {
+		if p.litCopy {
 			p.litBs = append(p.litBs, b)
 		}
 		p.w, p.r = 1, rune(b)
@@ -143,30 +206,57 @@ retry:
 	}
 decodeRune:
 	var w int
-	p.r, w = utf8.DecodeRune(p.bs[p.bsp:])
-	if p.r == utf8.RuneError && !utf8.FullRune(p.bs[p.bsp:]) {
+	p.r, w = utf8.DecodeRuneInString(p.bs[p.bsp:])
+	if p.r == utf8.RuneError && w == 1 && !utf8.FullRuneInString(p.bs[p.bsp:]) {
 		// we need more bytes to read a full non-ascii rune
 		if p.fill() > 0 {
 			goto decodeRune
 		}
 	}
-	if p.litBs != nil {
+	// Like bash, keep bytes which aren't valid UTF-8 as they are,
+	// each as a rune of its own.
+	if p.litCopy {
 		p.litBs = append(p.litBs, p.bs[p.bsp:p.bsp+uint(w)]...)
 	}
 	p.bsp += uint(w)
-	if p.r == utf8.RuneError && w == 1 {
-		p.posErr(p.nextPos(), "invalid UTF-8 encoding")
-	}
 	p.w = w
 	return p.r
 }
 
-// escapedNewline consumes the newline of width w after the backslash just
-// read, and records where its run of escaped newlines starts and ends.
-// bquotes is the number of backslashes before it removed for backquotes.
-func (p *Parser) escapedNewline(w, bquotes int) rune {
+// skipPlain reads the bytes following [Parser.r] which are plain in the given
+// context, without looking at them one by one like [Parser.rune]. The last of
+// them becomes [Parser.r], which only matters in that it is not special.
+func (p *Parser) skipPlain(context uint8) {
+	if p.r == '\n' || p.r == escNewl || p.bsp >= uint(len(p.bs)) {
+		return // rune counts lines
+	}
+	rest := p.bs[p.bsp:]
+	n := 0
+	for n < len(rest) && plainBytes[rest[n]]&context != 0 {
+		n++
+	}
+	if n == 0 {
+		return
+	}
+	if p.litCopy {
+		p.litBs = append(p.litBs, rest[:n]...)
+	}
+	p.col += int64(p.w) + int64(n) - 1
+	p.bsp += uint(n)
+	p.r, p.w = rune(rest[n-1]), 1
+}
+
+// escapedNewline consumes the newline after the backslash just read,
+// and records where its run of escaped newlines starts and ends.
+// dropped is the number of backslashes before it removed for backquotes.
+func (p *Parser) escapedNewline(dropped int) rune {
+	w := 1
+	if p.peek() == '\r' { // \\\r\n turns into \\\n
+		w = 2
+	}
+	p.litCut(1)
 	if p.r != escNewl {
-		p.escNewlPos = p.newPos(p.offs+int64(p.bsp)-1-int64(bquotes), p.col-int64(bquotes))
+		p.escNewlPos = p.newPos(p.offs+int64(p.bsp)-1-int64(dropped), p.col-int64(dropped))
 	}
 	p.col += int64(w - 1)
 	p.bsp += uint(w)
@@ -175,9 +265,26 @@ func (p *Parser) escapedNewline(w, bquotes int) rune {
 	return escNewl
 }
 
-// fill reads more bytes from the input src into readBuf.
-// Any bytes that had not yet been used at the end of the buffer
-// are slid into the beginning of the buffer.
+// srcText gets the text of a [strings.Reader], without copying it,
+// or of a [bytes.Reader], which both write all of it at once.
+type srcText struct{ s string }
+
+func (t *srcText) WriteString(s string) (int, error) {
+	t.s += s
+	return len(s), nil
+}
+
+func (t *srcText) Write(b []byte) (int, error) { return t.WriteString(string(b)) }
+
+// The size of the chunks in which the input is read, which starts at bufSize
+// and grows up to maxBufSize.
+const (
+	bufSize    = 1 << 10
+	maxBufSize = 64 << 10
+)
+
+// fill reads more bytes from the input src into bs, which drops
+// the bytes at its beginning which are no longer needed.
 // The number of read bytes is returned, which is at least one
 // unless a read error occurred, such as [io.EOF].
 func (p *Parser) fill() (n int) {
@@ -186,37 +293,66 @@ func (p *Parser) fill() (n int) {
 		// If we decided to stop for any reason, do not bother reading either.
 		return 0
 	}
-	p.keep()
-	p.offs += int64(p.bsp)
-	left := len(p.bs) - int(p.bsp)
-	copy(p.readBuf[:left], p.bs[p.bsp:]) // not always in readBuf; see [Parser.rewind]
-readAgain:
-	n, err := 0, p.readErr
-	if err == nil {
-		n, err = p.src.Read(p.readBuf[left:])
+	if p.readErr != nil {
+		// don't use p.errPass as we don't want to overwrite p.tok
+		p.err = p.readErr
+		return 0
+	}
+	// Keep the current rune, and any literal which it is a part of.
+	from := p.bsp - min(p.bsp, utf8.UTFMax)
+	if p.inLit && !p.litCopy {
+		from = min(from, p.litStart)
+	}
+	if p.marks > 0 {
+		from = min(from, uint(p.markFrom-p.offs))
+	}
+	var more string
+	if src, ok := p.src.(interface {
+		io.WriterTo
+		Len() int
+	}); ok {
+		// The input is in memory already.
+		src.WriteTo(&p.srcText)
+		more, p.srcText.s = p.srcText.s, ""
+		p.readEOF = true
+	} else {
+		// Read as much as we keep at least, so that copying
+		// the start of a long literal again and again stays cheap.
+		size := max(min(2*len(p.readBuf), maxBufSize), len(p.bs)-int(from), bufSize)
+		if len(p.readBuf) < size {
+			p.readBuf = make([]byte, size)
+		}
+		var err error
+		for n == 0 && err == nil {
+			n, err = p.src.Read(p.readBuf)
+		}
+		more = string(p.readBuf[:n])
 		p.readErr = err
 		if err == io.EOF {
 			p.readEOF = true
-		}
-	}
-	if n == 0 {
-		if err == nil {
-			goto readAgain
-		}
-		// don't use p.errPass as we don't want to overwrite p.tok
-		if err != io.EOF {
+		} else if err != nil && n == 0 {
 			p.err = err
 		}
-		if left > 0 {
-			p.bs = p.readBuf[:left]
-		} else {
-			p.bs = nil
-		}
-	} else {
-		p.bs = p.readBuf[:left+n]
 	}
-	p.bsp = 0
-	return n
+	if more == "" {
+		return 0
+	}
+	p.bs = p.bs[from:] + more
+	p.offs += int64(from)
+	p.bsp -= from
+	p.litStart -= min(p.litStart, from)
+	return len(more)
+}
+
+// peekAt returns the byte i places after [Parser.r],
+// reading more input if needed, or -1 if the input ends before it.
+func (p *Parser) peekAt(i int) int {
+	for int(p.bsp)+i >= len(p.bs) {
+		if p.fill() == 0 {
+			return -1
+		}
+	}
+	return int(p.bs[int(p.bsp)+i])
 }
 
 func (p *Parser) nextKeepSpaces() {
@@ -258,14 +394,44 @@ func (p *Parser) nextKeepSpaces() {
 			p.advanceLitArithmText(r)
 		}
 	case hdocBody, hdocBodyTabs:
+		if p.hdocStops[len(p.hdocStops)-1] == nil { // just closed
+			p.tok = _Newl
+			break
+		}
+		start := p.hdocStart
+		p.hdocStart = false
+		if start && r == '$' && p.gotHdocStop(p.hdocStops[len(p.hdocStops)-1]) {
+			p.hdocClosePos = p.pos
+			p.tok = _Newl
+			break
+		}
 		switch r {
 		case '`', '$':
 			p.tok = p.dqToken(r)
 		default:
-			p.advanceLitHdoc(r)
+			p.advanceLitHdoc(r, start)
+		}
+	case paramExpDblQuoted:
+		switch r {
+		case '}':
+			if p.paramSgl {
+				p.advanceLitOther(r)
+			} else {
+				p.tok = p.paramToken(r)
+			}
+		case '"':
+			if p.loneQuote() {
+				p.advanceLitOther(r)
+				break
+			}
+			fallthrough
+		case '`', '$':
+			p.tok = p.regToken(r)
+		default:
+			p.advanceLitOther(r)
 		}
 	case paramExpRepl:
-		if r == '/' {
+		if r == '/' && !p.slashPattern() {
 			p.rune()
 			p.tok = slash
 			break
@@ -340,12 +506,8 @@ skipSpace:
 	if p.lang.in(LangZsh) && p.zshWordStart() {
 		p.zshBraceDepth = 0 // unmatched braces start over in a new word
 	}
-	if p.stopAt != nil && (p.spaced || p.tok == illegalTok || p.stopToken()) {
-		// Note that the buffer may have been refilled since we read r,
-		// such as when peeking at the byte which follows a backslash,
-		// in which case r's bytes are gone and we cannot match on them.
-		w := uint(utf8.RuneLen(r))
-		if p.bsp >= w && bytes.HasPrefix(p.bs[p.bsp-w:], p.stopAt) {
+	if p.stopAt != "" && (p.spaced || p.tok == illegalTok || p.stopToken()) {
+		if w := uint(p.w); p.bsp >= w && strings.HasPrefix(p.bs[p.bsp-w:], p.stopAt) {
 			p.r = runeEOF
 			p.w = 1
 			p.tok = _EOF
@@ -379,7 +541,7 @@ skipSpace:
 				case escNewl:
 					// A backslash has no meaning in a comment, so treat the
 					// escaped newline as a backslash and a plain newline.
-					p.litBs = append(p.litBs, '\\', '\n')
+					p.litAppend("\\\n")
 					p.r, p.w = '\n', 1
 					break runeLoop
 				case '`':
@@ -387,6 +549,7 @@ skipSpace:
 						break runeLoop
 					}
 				}
+				p.skipPlain(plainComment)
 				r = p.rune()
 			}
 			if p.keepComments {
@@ -395,7 +558,7 @@ skipSpace:
 					Text: p.endLit(),
 				})
 			} else {
-				p.litBs = nil
+				p.inLit, p.litCopy = false, false
 			}
 			hash, trailing := p.pos, p.tok != _Newl
 			p.next()
@@ -405,7 +568,8 @@ skipSpace:
 		case '[':
 			// `[` only starts an `[idx]=val` element when it begins a new word;
 			// otherwise it continues a glob like `foo[0-9]`.
-			if p.quote == arrayElems && (p.spaced || p.tok == leftParen || p.tok == _Newl) {
+			if p.quote == arrayElems && (p.spaced || p.tok == leftParen || p.tok == _Newl) &&
+				(!p.lang.in(langBashLike) || p.elemIndex()) {
 				p.rune()
 				p.tok = leftBrack
 			} else {
@@ -416,7 +580,7 @@ skipSpace:
 				p.rune()
 				p.rune()
 				p.tok = assgnParen
-			} else if p.quote == arrayElems {
+			} else if p.quote == arrayElems && (p.tok == rightBrack || !p.lang.in(langBashLike)) {
 				p.rune()
 				p.tok = assgn
 			} else {
@@ -487,6 +651,32 @@ skipSpace:
 	}
 }
 
+// elemIndex reports whether the `[` starting an array element in Bash starts an
+// index like `[1]=x`. If not, as in `[0-9]*`, it's part of an ordinary word.
+func (p *Parser) elemIndex() bool {
+	depth := 1
+	quote := 0
+	for i := 0; ; i++ {
+		switch b := p.peekAt(i); {
+		case b < 0:
+			return true // for the error
+		case b == '\\' && quote != '\'':
+			i++
+		case b == quote:
+			quote = 0
+		case quote != 0:
+		case b == '\'', b == '"', b == '`':
+			quote = b
+		case b == '[':
+			depth++
+		case b == ']':
+			if depth--; depth == 0 {
+				return p.peekAssign(i + 1)
+			}
+		}
+	}
+}
+
 // extendedGlob determines whether we're parsing a Bash extended globbing expression.
 // For example, whether `*` or `@` are followed by `(` to form `@(foo)`.
 func (p *Parser) extendedGlob() bool {
@@ -497,7 +687,7 @@ func (p *Parser) extendedGlob() bool {
 		// Just like glob qualifiers, parse extended globs as literals in Zsh.
 		return false
 	}
-	if p.val == "function" {
+	if p.funcName {
 		// We don't support e.g. `function @() { ... }` at the moment, but we could.
 		return false
 	}
@@ -515,28 +705,31 @@ func (p *Parser) extendedGlob() bool {
 }
 
 func (p *Parser) peek() byte {
-	if int(p.bsp) >= len(p.bs) {
-		p.fill()
-	}
-	if int(p.bsp) >= len(p.bs) {
+	if int(p.bsp) >= len(p.bs) && p.fill() == 0 {
 		return utf8.RuneSelf
 	}
 	return p.bs[p.bsp]
 }
 
 func (p *Parser) peekTwo() (byte, byte) {
-	// TODO: This should loop for slow readers, e.g. those providing one byte at
-	// a time. Use a loop and test it with [testing/iotest.OneByteReader].
-	if int(p.bsp+1) >= len(p.bs) {
-		p.fill()
-	}
+	p2 := p.peekAt(1)
 	if int(p.bsp) >= len(p.bs) {
 		return utf8.RuneSelf, utf8.RuneSelf
 	}
-	if int(p.bsp+1) >= len(p.bs) {
+	if p2 < 0 {
 		return p.bs[p.bsp], utf8.RuneSelf
 	}
-	return p.bs[p.bsp], p.bs[p.bsp+1]
+	return p.bs[p.bsp], byte(p2)
+}
+
+// opRune is like [Parser.rune] within an operator, which escaped newlines
+// may be in the middle of.
+func (p *Parser) opRune() rune {
+	r := p.rune()
+	for r == escNewl {
+		r = p.rune()
+	}
+	return r
 }
 
 func (p *Parser) regToken(r rune) token {
@@ -552,12 +745,12 @@ func (p *Parser) regToken(r rune) token {
 		// properly handle backslashes in the lexer.
 		return bckQuote
 	case '&':
-		switch p.rune() {
+		switch p.opRune() {
 		case '&':
 			p.rune()
 			return andAnd
 		case '>':
-			switch p.rune() {
+			switch p.opRune() {
 			case '|':
 				p.rune()
 				return rdrAllClob
@@ -567,7 +760,7 @@ func (p *Parser) regToken(r rune) token {
 					return rdrAllClob
 				}
 			case '>':
-				switch p.rune() {
+				switch p.opRune() {
 				case '|':
 					p.rune()
 					return appAllClob
@@ -593,7 +786,7 @@ func (p *Parser) regToken(r rune) token {
 		}
 		return and
 	case '|':
-		switch p.rune() {
+		switch p.opRune() {
 		case '|':
 			p.rune()
 			return orOr
@@ -606,7 +799,7 @@ func (p *Parser) regToken(r rune) token {
 		}
 		return or
 	case '$':
-		switch p.rune() {
+		switch p.opRune() {
 		case '\'':
 			if !p.lang.in(langBashLike | LangMirBSDKorn | LangZsh) {
 				break
@@ -630,7 +823,7 @@ func (p *Parser) regToken(r rune) token {
 			p.rune()
 			return dollBrack
 		case '(':
-			if p.rune() == '(' {
+			if p.opRune() == '(' {
 				p.rune()
 				return dollDblParen
 			}
@@ -638,7 +831,7 @@ func (p *Parser) regToken(r rune) token {
 		}
 		return dollar
 	case '(':
-		if p.rune() == '(' && p.lang.in(langBashLike|LangMirBSDKorn|LangZsh) && p.quote != testExpr {
+		if p.opRune() == '(' && p.lang.in(langBashLike|LangMirBSDKorn|LangZsh) && p.quote != testExpr {
 			p.rune()
 			return dblLeftParen
 		}
@@ -647,9 +840,9 @@ func (p *Parser) regToken(r rune) token {
 		p.rune()
 		return rightParen
 	case ';':
-		switch p.rune() {
+		switch p.opRune() {
 		case ';':
-			if p.rune() == '&' && p.lang.in(langBashLike) {
+			if p.opRune() == '&' && p.lang.in(langBashLike) {
 				p.rune()
 				return dblSemiAnd
 			}
@@ -669,9 +862,9 @@ func (p *Parser) regToken(r rune) token {
 		}
 		return semicolon
 	case '<':
-		switch p.rune() {
+		switch p.opRune() {
 		case '<':
-			switch p.rune() {
+			switch p.opRune() {
 			case '-':
 				p.rune()
 				return dashHdoc
@@ -695,9 +888,9 @@ func (p *Parser) regToken(r rune) token {
 		}
 		return rdrIn
 	case '>':
-		switch p.rune() {
+		switch p.opRune() {
 		case '>':
-			switch p.rune() {
+			switch p.opRune() {
 			case '|':
 				p.rune()
 				return appClob
@@ -710,7 +903,7 @@ func (p *Parser) regToken(r rune) token {
 				if !p.lang.in(LangZsh) {
 					break
 				}
-				switch p.rune() {
+				switch p.opRune() {
 				case '|':
 					p.rune()
 					return appAllClob // >>&| is an alias for &>>|
@@ -722,7 +915,7 @@ func (p *Parser) regToken(r rune) token {
 			}
 			return appOut
 		case '&':
-			r = p.rune()
+			r = p.opRune()
 			if p.lang.in(LangZsh) {
 				switch r {
 				case '|':
@@ -754,6 +947,12 @@ func (p *Parser) regToken(r rune) token {
 	panic("unreachable")
 }
 
+// slashPattern reports whether p.r is a slash which starts the pattern in
+// ${x////-}, as Bash takes the character after the operator as is.
+func (p *Parser) slashPattern() bool {
+	return p.tok == dblSlash && p.lang.in(langBashLike)
+}
+
 func (p *Parser) dqToken(r rune) token {
 	switch r {
 	case '"':
@@ -764,7 +963,7 @@ func (p *Parser) dqToken(r rune) token {
 		// properly handle backslashes in the lexer.
 		return bckQuote
 	case '$':
-		switch p.rune() {
+		switch p.opRune() {
 		case '{':
 			p.rune()
 			return dollBrace
@@ -775,7 +974,7 @@ func (p *Parser) dqToken(r rune) token {
 			p.rune()
 			return dollBrack
 		case '(':
-			if p.rune() == '(' {
+			if p.opRune() == '(' {
 				p.rune()
 				return dollDblParen
 			}
@@ -1038,41 +1237,79 @@ func (p *Parser) arithmToken(r rune) token {
 	panic("unreachable")
 }
 
+// newLit starts a literal with r, which must be [Parser.r].
 func (p *Parser) newLit(r rune) {
-	switch {
-	case r < utf8.RuneSelf:
-		p.litBs = p.litBuf[:1]
-		p.litBs[0] = byte(r)
-	case r == runeEOF || r == escNewl:
-		// sentinel runes not present in the input as-is
-		p.litBs = p.litBuf[:0]
+	p.inLit, p.litCopy = true, false
+	switch r {
+	case runeEOF:
+		p.litStart = uint(len(p.bs))
+	case escNewl:
+		p.litStart = p.bsp // the escaped newline isn't part of the literal
 	default:
-		w := utf8.RuneLen(r)
-		p.litBs = append(p.litBuf[:0], p.bs[p.bsp-uint(w):p.bsp]...)
+		p.litStart = p.bsp - uint(p.w)
 	}
 }
 
-func (p *Parser) endLit() (s string) {
-	if p.r == runeEOF || p.r == escNewl {
-		s = string(p.litBs)
-	} else {
-		s = string(p.litBs[:len(p.litBs)-p.w])
+// litCut leaves the last n bytes read out of the literal being lexed, if any,
+// which can then no longer be a substring of the input.
+func (p *Parser) litCut(n uint) {
+	if p.inLit && !p.litCopy {
+		p.litBs = append(p.litBs[:0], p.bs[p.litStart:p.bsp-n]...)
+		p.litCopy = true
 	}
-	p.litBs = nil
+}
+
+// litAppend adds s to the literal being lexed instead of the last rune.
+// That is an escaped newline, which is not in the literal yet.
+func (p *Parser) litAppend(s string) {
+	if !p.litCopy {
+		p.litBs, p.litCopy = p.litBs[:0], true // starts with the escaped newline
+	}
+	p.litBs = append(p.litBs, s...)
+}
+
+// litLen returns the length of the literal being lexed, including [Parser.r].
+func (p *Parser) litLen() int {
+	if p.litCopy {
+		return len(p.litBs)
+	}
+	return int(min(p.bsp, uint(len(p.bs))) - p.litStart)
+}
+
+// litSoFar returns the literal being lexed before [Parser.r],
+// which must be a single byte in the input.
+func (p *Parser) litSoFar() string {
+	if p.litCopy {
+		return string(p.litBs[:len(p.litBs)-1])
+	}
+	return p.bs[p.litStart : p.bsp-1]
+}
+
+func (p *Parser) endLit() (s string) {
+	end := p.litLen()
+	if p.r != runeEOF && p.r != escNewl {
+		end -= p.w
+	}
+	if p.litCopy {
+		s = string(p.litBs[:end])
+	} else if end > 0 {
+		s = p.bs[p.litStart : p.litStart+uint(end)]
+	}
+	p.inLit, p.litCopy = false, false
 	return s
 }
 
 func (p *Parser) isLitRedir() bool {
-	lit := p.litBs[:len(p.litBs)-1]
+	lit := p.litSoFar()
 	if lit[0] == '{' && lit[len(lit)-1] == '}' {
 		name := lit[1 : len(lit)-1]
 		// Bash also allows an array element such as {name[idx]}.
 		if p.lang.in(langBashLike) && len(name) > 0 && name[len(name)-1] == ']' {
-			if i := bytes.IndexByte(name, '['); i > 0 && i < len(name)-2 {
+			if i := strings.IndexByte(name, '['); i > 0 && i < len(name)-2 {
 				name = name[:i]
 			}
 		}
-		return validName(name)
+		return ValidName(name)
 	}
 	return numberLiteral(lit)
 }
@@ -1095,6 +1332,23 @@ func paramNameStartRune[T rune | byte](r T) bool {
 	return singleRuneParam(r) || paramNameRune(r)
 }
 
+// loneQuote reports whether p.r is a double quote without another one before
+// the end of the single quotes it's in, within [paramExpDblQuoted].
+// Bash drops it, so that "${x:-'"'}" results in two single quotes.
+func (p *Parser) loneQuote() bool {
+	if p.quote != paramExpDblQuoted || !p.paramSgl {
+		return false
+	}
+	for i := 0; ; i++ {
+		switch p.peekAt(i) {
+		case '\'':
+			return true
+		case '"', -1:
+			return false
+		}
+	}
+}
+
 func (p *Parser) advanceLitOther(r rune) {
 	tok := _LitWord
 	rbraceEnd, rbrace := -1, Pos{} // an unmatched `}` in a let argument
@@ -1102,19 +1356,37 @@ loop:
 	for p.newLit(r); r != runeEOF; r = p.rune() {
 		switch r {
 		case '\\': // escaped byte follows
+			if p.quote == paramExpDblQuoted && p.paramSgl && p.peek() == '\'' {
+				break
+			}
 			p.rune()
-		case '\'', '"', '`', '$':
+		case '\'':
+			if p.quote == paramExpDblQuoted {
+				p.paramSgl = !p.paramSgl
+				break
+			}
+			tok = _Lit
+			break loop
+		case '"', '`', '$':
+			if r == '"' && p.loneQuote() {
+				if p.litCopy {
+					p.litBs = p.litBs[:len(p.litBs)-1]
+				}
+				p.litCut(1)
+				break
+			}
 			tok = _Lit
 			break loop
 		case '}':
-			if p.quote&allParamExp != 0 {
+			if p.quote&allParamExp != 0 && !(p.quote == paramExpDblQuoted && p.paramSgl) {
 				break loop
 			}
 			if p.quote == arithmExprLet {
-				rbraceEnd, rbrace = len(p.litBs), p.nextPos()
+				rbraceEnd, rbrace = p.litLen(), p.nextPos()
 			}
 		case '/':
-			if p.quote != paramExpExp {
+			if p.quote != paramExpExp && p.quote != paramExpDblQuoted &&
+				!(p.litLen() == 1 && p.slashPattern()) {
 				break loop
 			}
 		case ':', '=', '%', '^', ',', '?', '!', '~', '*':
@@ -1135,6 +1407,7 @@ loop:
 				break loop
 			}
 		}
+		p.skipPlain(plainOther)
 	}
 	val := p.endLit()
 	// let arguments are words too, as in `{ let x=1}`.
@@ -1147,24 +1420,18 @@ loop:
 // zshNumRange peeks at the bytes after '<' to check for a zsh numeric
 // range glob pattern like <->, <5->, <-10>, or <5-10>.
 func (p *Parser) zshNumRange() bool {
-	// Peeking a handful of bytes here should be enough.
-	// TODO: This should loop for slow readers, e.g. those providing one byte at
-	// a time. Use a loop and test it with [testing/iotest.OneByteReader].
-	if int(p.bsp) >= len(p.bs) {
-		p.fill()
+	i := 0
+	for i < bufSize && asciiDigit(rune(p.peekAt(i))) {
+		i++
 	}
-	rest := p.bs[p.bsp:]
-	for len(rest) > 0 && asciiDigit(rest[0]) {
-		rest = rest[1:]
-	}
-	if len(rest) == 0 || rest[0] != '-' {
+	if p.peekAt(i) != '-' {
 		return false
 	}
-	rest = rest[1:]
-	for len(rest) > 0 && asciiDigit(rest[0]) {
-		rest = rest[1:]
+	i++
+	for i < bufSize && asciiDigit(rune(p.peekAt(i))) {
+		i++
 	}
-	return len(rest) > 0 && rest[0] == '>'
+	return p.peekAt(i) == '>'
 }
 
 // zshBraces reports whether we are lexing unquoted zsh words,
@@ -1260,10 +1527,10 @@ loop:
 			}
 		case '=':
 			if p.eqlOffs < 0 {
-				p.eqlOffs = len(p.litBs) - 1
+				p.eqlOffs = p.litLen() - 1
 			}
 		case '}':
-			if p.quote == subCmdBraces && len(p.litBs) == 1 {
+			if p.quote == subCmdBraces && p.litLen() == 1 {
 				// A word-initial `}` closes the substitution even if
 				// more characters follow, as in `${ foo;}bar`.
 				p.rune()
@@ -1274,7 +1541,7 @@ loop:
 			case p.zshBraceDepth > 0:
 				p.zshBraceDepth--
 			default:
-				prevEnd, rbraceEnd, rbrace = rbraceEnd, len(p.litBs), p.nextPos()
+				prevEnd, rbraceEnd, rbrace = rbraceEnd, p.litLen(), p.nextPos()
 			}
 		case '{':
 			if p.zshBraces() {
@@ -1286,13 +1553,14 @@ loop:
 			// Words like `{a[i]}` are kept whole to prefix a redirect operator.
 			// Only the first '[' can follow a name.
 			if !sawBrack && p.lang.in(langBashLike|LangMirBSDKorn|LangZsh) &&
-				validName(p.litBs[:len(p.litBs)-1]) &&
+				ValidName(p.litSoFar()) &&
 				(p.nakedIndex || p.indexAssign()) {
 				tok = _Lit
 				break loop
 			}
 			sawBrack = true
 		}
+		p.skipPlain(plainNone)
 	}
 	val := p.endLit()
 	// The word ends here, unless a glob qualifier like `a}(N)` follows.
@@ -1304,27 +1572,12 @@ loop:
 
 // indexAssign peeks past the '[' just read to report whether the index is
 // followed by '=' or "+=". When unsure, such as with an index which is not
-// a plain literal or which does not fit in the buffer, it reports true.
+// a plain literal, it reports true.
 func (p *Parser) indexAssign() bool {
-	const (
-		peekEOF  = -1
-		peekFull = -2 // the read buffer cannot fit more bytes
-	)
-	byteAt := func(i int) int {
-		for int(p.bsp)+i >= len(p.bs) {
-			if i >= len(p.readBuf) {
-				return peekFull
-			}
-			if p.fill() == 0 {
-				return peekEOF
-			}
-		}
-		return int(p.bs[int(p.bsp)+i])
-	}
 	i := 0
-	for b := byteAt(i); b != ']'; b = byteAt(i) {
+	for b := p.peekAt(i); b != ']'; b = p.peekAt(i) {
 		switch b {
-		case peekEOF, peekFull, ' ', '\t', '\r', '\n', '\\', '[', '{', '}':
+		case -1, ' ', '\t', '\r', '\n', '\\', '[', '{', '}':
 			return true
 		}
 		if regOps(rune(b)) {
@@ -1332,31 +1585,31 @@ func (p *Parser) indexAssign() bool {
 		}
 		i++
 	}
-	// next returns the following byte, skipping line continuations like bash.
+	return p.peekAssign(i + 1)
+}
+
+// peekAssign reports whether '=' or "+=" is i bytes after [Parser.r],
+// skipping line continuations like bash.
+func (p *Parser) peekAssign(i int) bool {
 	next := func() int {
-		i++
-		for byteAt(i) == '\\' {
-			n := byteAt(i + 1)
-			if n == '\r' {
-				n = byteAt(i + 2)
-				i++
+		for p.peekAt(i) == '\\' {
+			n := i + 1
+			if p.peekAt(n) == '\r' {
+				n++
 			}
-			switch n {
-			case '\n':
-				i += 2
-			case peekFull:
-				return peekFull
-			default:
+			if p.peekAt(n) != '\n' {
 				return '\\'
 			}
+			i = n + 1
 		}
-		return byteAt(i)
+		i++
+		return p.peekAt(i - 1)
 	}
 	b := next()
 	if b == '+' {
 		b = next()
 	}
-	return b == '=' || b == peekFull
+	return b == '='
 }
 
 func (p *Parser) advanceLitDquote(r rune) {
@@ -1372,6 +1625,7 @@ loop:
 			tok = _Lit
 			break loop
 		}
+		p.skipPlain(plainDquote)
 	}
 	p.tok, p.val = tok, p.endLit()
 }
@@ -1401,23 +1655,27 @@ loop:
 	p.tok, p.val = tok, p.endLit()
 }
 
-func (p *Parser) advanceLitHdoc(r rune) {
-	// Unlike the rest of nextKeepSpaces quote states, we handle escaped
-	// newlines here. If lastTok==_Lit, then we know we're following an
-	// escaped newline, so the first line can't end the heredoc.
-	lastTok := p.tok
+// advanceLitHdoc reads literal text in the body of a heredoc.
+// lineStart is false in the middle of a line, such as after an expansion.
+func (p *Parser) advanceLitHdoc(r rune, lineStart bool) {
+	// Unlike the rest of nextKeepSpaces quote states,
+	// we handle escaped newlines here.
+	continued := false
 	for r == escNewl {
 		r = p.rune()
-		lastTok = _Lit
+		continued = true
 	}
 	p.pos = p.nextPos()
 
 	p.tok = _Lit
 	p.newLit(r)
-	for p.quote == hdocBodyTabs && r == '\t' {
+	for p.quote == hdocBodyTabs && r == '\t' && (lineStart || continued) {
 		r = p.rune()
 	}
-	lStart := len(p.litBs) - p.w
+	lStart := -1 // of the line in the literal, if it may end the heredoc
+	if lineStart && !continued {
+		lStart = p.litLen() - p.w
+	}
 	atLineStart := true
 	var lPos Pos
 	stop := p.hdocStops[len(p.hdocStops)-1]
@@ -1425,6 +1683,14 @@ func (p *Parser) advanceLitHdoc(r rune) {
 		if atLineStart {
 			lPos = p.nextPos() // the first rune in the line
 			atLineStart = false
+			if lStart >= 0 && p.gotHdocStop(stop) {
+				p.hdocClosePos = lPos
+				p.val = p.endLit()[:lStart]
+				if p.val == "" {
+					p.tok = _Newl
+				}
+				return
+			}
 		}
 		switch r {
 		case escNewl, '$':
@@ -1439,31 +1705,16 @@ func (p *Parser) advanceLitHdoc(r rune) {
 			}
 			fallthrough
 		case '\n', runeEOF:
-			if lStart == 0 && lastTok == _Lit {
-				// This line starts right after an escaped
-				// newline, so it should never end the heredoc.
-			} else if lStart >= 0 {
-				// TODO: lStart is also 0 when this literal follows an
-				// expansion mid-line, so "${x}EOF" wrongly ends the heredoc.
-				// Compare the current line with the stop word.
-				line := p.litBs[lStart:]
-				if r != runeEOF && len(line) > 0 {
-					line = line[:len(line)-1] // minus trailing character
+			// Compare the current line with the stop word.
+			if lStart >= 0 && p.litLineIs(lStart, stop) {
+				p.tok = _LitWord
+				p.val = p.endLit()[:lStart]
+				if p.val == "" {
+					p.tok = _Newl
 				}
-				if bytes.Equal(line, stop) {
-					p.tok = _LitWord
-					p.val = p.endLit()[:lStart]
-					if p.val == "" {
-						p.tok = _Newl
-					}
-					if stop != nil {
-						// Not the newline lexed right after the closing word,
-						// which matches as an empty line with a nil stop word.
-						p.hdocClosePos = lPos
-					}
-					p.hdocStops[len(p.hdocStops)-1] = nil
-					return
-				}
+				p.hdocClosePos = lPos
+				p.hdocStops[len(p.hdocStops)-1] = nil
+				return
 			}
 			if r != '\n' {
 				// Like other shells, end an unclosed heredoc
@@ -1476,10 +1727,58 @@ func (p *Parser) advanceLitHdoc(r rune) {
 			for p.quote == hdocBodyTabs && p.peek() == '\t' {
 				p.rune()
 			}
-			lStart = len(p.litBs)
+			lStart = p.litLen()
 			atLineStart = true
+			continue
+		}
+		p.skipPlain(plainHdoc)
+	}
+}
+
+// litLineIs reports whether the last line of the literal being lexed,
+// which starts at an offset and is followed by [Parser.r], is the given one.
+func (p *Parser) litLineIs(start int, line []byte) bool {
+	end := p.litLen()
+	if p.r != runeEOF && end > start {
+		end-- // the newline or backquote after it
+	}
+	if end-start != len(line) {
+		return false
+	}
+	if p.litCopy {
+		return string(p.litBs[start:end]) == string(line)
+	}
+	return p.bs[p.litStart+uint(start):p.litStart+uint(end)] == string(line)
+}
+
+// gotHdocStop consumes the closing word of a heredoc at the start of a line
+// where comparing it to the whole line won't do. That's if the parenthesis
+// ending a command substitution follows, as in "$(cat <<EOF", "foo", "EOF)",
+// which Bash warns about, or if the word looks like an expansion, as in <<A$x.
+func (p *Parser) gotHdocStop(stop []byte) bool {
+	expansion := bytes.IndexByte(stop, '$') >= 0
+	if len(stop) == 0 || p.r != rune(stop[0]) || p.comSubs == 0 && !expansion || !p.lang.in(langBashLike) {
+		return false
+	}
+	for i, b := range stop[1:] {
+		if p.peekAt(i) != int(b) {
+			return false
 		}
 	}
+	i := len(stop) - 1
+	if next := p.peekAt(i); !expansion || next != '\n' && next >= 0 {
+		for p.comSubs > 0 && (p.peekAt(i) == ' ' || p.peekAt(i) == '\t') {
+			i++
+		}
+		if p.comSubs == 0 || p.peekAt(i) != ')' {
+			return false
+		}
+	}
+	for range stop {
+		p.rune()
+	}
+	p.hdocStops[len(p.hdocStops)-1] = nil
+	return true
 }
 
 func (p *Parser) quotedHdocWord() *Word {
@@ -1491,8 +1790,16 @@ func (p *Parser) quotedHdocWord() *Word {
 		for p.quote == hdocBodyTabs && r == '\t' {
 			r = p.rune()
 		}
-		lStart := len(p.litBs) - p.w
+		lStart := p.litLen() - p.w
 		lPos := p.nextPos()
+		if p.gotHdocStop(stop) {
+			p.hdocClosePos = lPos
+			val := p.endLit()[:lStart]
+			if val == "" {
+				return nil
+			}
+			return p.wordOne(p.lit(pos, val))
+		}
 	runeLoop:
 		for {
 			switch r {
@@ -1503,21 +1810,21 @@ func (p *Parser) quotedHdocWord() *Word {
 					break runeLoop
 				}
 			case escNewl:
-				p.litBs = append(p.litBs, '\\', '\n')
+				if p.bquoteNewl {
+					break
+				}
+				p.litAppend("\\\n")
 				p.escNewlEnd = -1 // part of the literal, not removed
 				break runeLoop
 			}
+			p.skipPlain(plainHdoc)
 			r = p.rune()
 		}
 		if lStart < 0 {
 			continue
 		}
 		// Compare the current line with the stop word.
-		line := p.litBs[lStart:]
-		if r != runeEOF && len(line) > 0 {
-			line = line[:len(line)-1] // minus \n
-		}
-		if bytes.Equal(line, stop) {
+		if p.litLineIs(lStart, stop) {
 			p.hdocClosePos = lPos
 			p.hdocStops[len(p.hdocStops)-1] = nil
 			val := p.endLit()[:lStart]

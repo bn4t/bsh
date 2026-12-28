@@ -1033,6 +1033,14 @@ func (e *expander) arithmKey(str string, expand bool) (string, error) {
 	return e.arithmTextKey(expr.Parts)
 }
 
+// SubscriptKey expands the subscript of an associative array element which is
+// part of a string, as in [ -v 'a[$key]' ].
+func SubscriptKey(cfg *Config, str string) (string, error) {
+	e := newExpander(cfg)
+	defer e.release()
+	return e.arithmKey(str, true)
+}
+
 // arithmTextKey is like arithmKey for the parts of an [syntax.ArithmText].
 func (e *expander) arithmTextKey(parts []syntax.WordPart) (string, error) {
 	var sb strings.Builder

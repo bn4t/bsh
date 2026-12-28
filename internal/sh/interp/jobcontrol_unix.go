@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"os/signal"
 	"sync"
@@ -39,6 +38,7 @@ var (
 type jobControl struct {
 	tty       int // descriptor of the controlling terminal
 	shellPgid int
+	script    bool // set by set -m in a script, without using a terminal
 	mu        sync.Mutex
 }
 
@@ -62,10 +62,17 @@ func newJobControl(tty *os.File) (*jobControl, error) {
 	return jc, nil
 }
 
+func newScriptJobControl() *jobControl {
+	return &jobControl{shellPgid: syscall.Getpgrp(), script: true}
+}
+
 // setForeground gives the terminal to process group pgid. The shell may be
 // in the background while doing so, which would send it SIGTTOU, so that
 // signal is ignored for the duration of the call.
 func (jc *jobControl) setForeground(pgid int) error {
+	if jc.script {
+		return nil
+	}
 	jc.mu.Lock()
 	defer jc.mu.Unlock()
 	signal.Ignore(syscall.SIGTTOU)
@@ -213,37 +220,30 @@ func (g *jobGroup) markContinuedLocked() {
 	g.broadcast()
 }
 
-// start starts a program in the job's process group. A foreground job's
-// first process puts its group in the foreground itself, between fork and
-// exec, so it never touches the terminal while in the background.
-func (g *jobGroup) start(path string, args, env []string, dir string, files []*os.File) (*jobProc, error) {
+// start starts a program in the job's process group, which is the group's
+// first one if it doesn't exist yet. If the job is in the foreground, the
+// program only runs once its group is, so it never touches the terminal while
+// in the background.
+func (g *jobGroup) start(r *Runner, path string, args []string, attr *procAttr) (*jobProc, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	proc, err := g.startLocked(path, args, env, dir, files)
+	proc, err := g.startLocked(r, path, args, attr)
 	if err != nil && g.pgid != 0 && errors.Is(err, syscall.EPERM) {
 		// Every process of the group exited, so it no longer exists;
 		// start a new group.
 		g.pgid = 0
-		proc, err = g.startLocked(path, args, env, dir, files)
+		proc, err = g.startLocked(r, path, args, attr)
 	}
 	return proc, err
 }
 
-func (g *jobGroup) startLocked(path string, args, env []string, dir string, files []*os.File) (*jobProc, error) {
-	attr := &syscall.SysProcAttr{Setpgid: true, Pgid: g.pgid}
-	ctty := -1
+func (g *jobGroup) startLocked(r *Runner, path string, args []string, attr *procAttr) (*jobProc, error) {
+	attr.pgid = g.pgid
+	attr.foreground = nil
 	if g.pgid == 0 && g.fg {
-		for i, f := range files {
-			if term.IsTerminal(int(f.Fd())) {
-				ctty = i
-				break
-			}
-		}
-		if ctty >= 0 {
-			attr.Foreground, attr.Ctty = true, ctty
-		}
+		attr.foreground = func(pgid int) { _ = g.jc.setForeground(pgid) }
 	}
-	p, err := os.StartProcess(path, args, &os.ProcAttr{Dir: dir, Env: env, Files: files, Sys: attr})
+	p, err := r.startProgram(path, args, attr)
 	if err != nil {
 		return nil, err
 	}
@@ -252,11 +252,6 @@ func (g *jobGroup) startLocked(path string, args, env []string, dir string, file
 	first := g.pgid == 0 && g.onStart != nil
 	if g.pgid == 0 {
 		g.pgid = pid
-		if g.fg && ctty < 0 {
-			// No standard stream is the terminal, but the program may
-			// still open /dev/tty itself.
-			_ = g.jc.setForeground(pid)
-		}
 	}
 	proc := &jobProc{pid: pid}
 	g.procs = append(g.procs, proc)
@@ -348,54 +343,18 @@ func waitStatusCode(ws syscall.WaitStatus) uint8 {
 // stopStatus is the status of a command stopped by Ctrl-Z, like bash.
 const stopStatus = 128 + uint8(syscall.SIGTSTP)
 
-// runJobProcess runs a program as part of job g and waits for it to exit or
-// stop, like DefaultExecHandler does for a program without job control.
-func runJobProcess(ctx context.Context, g *jobGroup, hc HandlerContext, killTimeout time.Duration, path string, args []string) error {
-	files, closeFiles, copiers, err := stdioFiles(hc.Stdin, hc.Stdout, hc.Stderr)
-	if err != nil {
-		fmt.Fprintln(hc.Stderr, err)
-		return ExitStatus(126)
-	}
-	extra, extraStarted, extraDone, err := hc.runner.extraFiles()
-	if err != nil {
-		closeFiles()
-		fmt.Fprintln(hc.Stderr, err)
-		return ExitStatus(126)
-	}
-	defer extraDone()
-	files = append(files, extra...)
-	env := execEnv(hc.Env)
-	var proc *jobProc
-	err = nil
-	for delay := time.Millisecond; ; delay *= 2 {
-		proc, err = g.start(path, args, env, hc.Dir, files)
-		if !isETXTBSY(err) || delay >= 300*time.Millisecond {
-			break
-		}
-		time.Sleep(delay) // see DefaultExecHandler
-	}
-	closeFiles() // the child has its own copies
-	extraStarted()
-	if err != nil {
-		copiers.Wait()
-		if isENOEXEC(err) {
-			hc.runner.reportBgStart(0)
-			return runScriptENOEXEC(ctx, hc, killTimeout, path, args)
-		}
-		fmt.Fprintf(hc.Stderr, "%s%s: %v\n", hc.shellErrPrefix(), args[0], err)
-		return ExitStatus(126)
-	}
-	hc.runner.reportBgStart(proc.pid)
-	hc.runner.execStarted()
+// jobProcess is a program run as part of a job.
+type jobProcess struct {
+	*jobProc
+	g *jobGroup
+}
 
-	ws, stopped := g.waitProc(ctx, proc, killTimeout)
-	if stopped {
-		// Leave the copiers running: the stopped job may be continued.
-		return ExitStatus(stopStatus)
-	}
-	copiers.Wait()
-	code := waitStatusCode(ws)
-	if ws.Signaled() && ws.Signal() == syscall.SIGINT {
+func (p jobProcess) id() int { return p.pid }
+
+func (p jobProcess) wait(ctx context.Context, killTimeout time.Duration) (syscall.WaitStatus, bool) {
+	g := p.g
+	ws, stopped := g.waitProc(ctx, p.jobProc, killTimeout)
+	if !stopped && ws.Signaled() && ws.Signal() == syscall.SIGINT {
 		// Like bash, Ctrl-C in a foreground job abandons the rest of the
 		// command line, as if the shell itself had been interrupted.
 		g.mu.Lock()
@@ -406,10 +365,7 @@ func runJobProcess(ctx context.Context, g *jobGroup, hc HandlerContext, killTime
 			cancel(errJobInterrupted)
 		}
 	}
-	if code == 0 {
-		return nil
-	}
-	return ExitStatus(code)
+	return ws, stopped
 }
 
 // waitProc waits for p to exit, or for the job to stop. When the context is
@@ -444,11 +400,7 @@ func (g *jobGroup) waitProc(ctx context.Context, p *jobProc, killTimeout time.Du
 				// Another process of the job got Ctrl-C; this one
 				// got it too, so let it finish on its own.
 			default:
-				sig := syscall.SIGINT
-				if ks, ok := cause.(killSignal); ok {
-					sig = syscall.Signal(ks)
-				}
-				_ = syscall.Kill(p.pid, sig)
+				_ = syscall.Kill(p.pid, cancelSignal(ctx))
 				_ = syscall.Kill(p.pid, syscall.SIGCONT) // a stopped process can't die
 				if killTimeout > 0 {
 					killTimer = time.After(killTimeout)
@@ -458,79 +410,6 @@ func (g *jobGroup) waitProc(ctx context.Context, p *jobProc, killTimeout time.Du
 	}
 }
 
-// stdioFiles returns the three standard streams as files, creating pipes
-// with copying goroutines for any reader or writer which isn't one.
-func stdioFiles(stdin io.Reader, stdout, stderr io.Writer) (files []*os.File, closeChild func(), copiers *sync.WaitGroup, err error) {
-	copiers = new(sync.WaitGroup)
-	var toClose []*os.File
-	closeChild = func() {
-		for _, f := range toClose {
-			f.Close()
-		}
-		toClose = nil
-	}
-	devNull := func(flag int) (*os.File, error) {
-		f, err := os.OpenFile(os.DevNull, flag, 0)
-		if err == nil {
-			toClose = append(toClose, f)
-		}
-		return f, err
-	}
-	in, err := func() (*os.File, error) {
-		if f, ok := stdin.(*os.File); ok && f != nil {
-			return f, nil
-		}
-		if stdin == nil {
-			return devNull(os.O_RDONLY)
-		}
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			return nil, err
-		}
-		toClose = append(toClose, pr)
-		copiers.Go(func() {
-			io.Copy(pw, stdin)
-			pw.Close()
-		})
-		return pr, nil
-	}()
-	if err != nil {
-		closeChild()
-		return nil, nil, nil, err
-	}
-	out := func(w io.Writer) (*os.File, error) {
-		if f, ok := w.(*os.File); ok && f != nil {
-			return f, nil
-		}
-		if w == nil {
-			return devNull(os.O_WRONLY)
-		}
-		pr, pw, err := os.Pipe()
-		if err != nil {
-			return nil, err
-		}
-		toClose = append(toClose, pw)
-		copiers.Go(func() {
-			io.Copy(w, pr)
-			pr.Close()
-		})
-		return pw, nil
-	}
-	o, err := out(stdout)
-	if err != nil {
-		closeChild()
-		return nil, nil, nil, err
-	}
-	e := o
-	if stderr != stdout {
-		if e, err = out(stderr); err != nil {
-			closeChild()
-			return nil, nil, nil, err
-		}
-	}
-	return []*os.File{in, o, e}, closeChild, copiers, nil
-}
-
 // signalByName parses a signal name or number, like "TERM", "SIGTERM" or "15".
 func signalByName(s string) (syscall.Signal, bool) {
 	var n int
@@ -538,7 +417,7 @@ func signalByName(s string) (syscall.Signal, bool) {
 		return syscall.Signal(n), n >= 0 && n < 65
 	}
 	name := s
-	if len(name) < 3 || name[:3] != "SIG" {
+	if len(name) < 3 || upper(name[:3]) != "SIG" {
 		name = "SIG" + name
 	}
 	sig := signalNum(upper(name))

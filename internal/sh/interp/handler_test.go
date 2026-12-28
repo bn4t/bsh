@@ -1120,7 +1120,7 @@ func TestBackgroundContext(t *testing.T) {
 			qt.Assert(t, qt.IsNil(err))
 
 			ctx, cancel := context.WithCancel(context.WithValue(t.Context(), ctxKey{}, "run"))
-			if strings.Contains(script, "wait") {
+			if strings.Contains(script, "wait") || strings.Contains(script, "$(") {
 				go func() {
 					<-started
 					cancel() // the line is interrupted

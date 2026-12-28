@@ -5,6 +5,10 @@
 
 package interp
 
+type shellLimits struct{}
+
+var startLimits *shellLimits
+
 func (r *Runner) ulimitBuiltin(args []string) exitStatus {
 	r.errf("ulimit: not supported on this system\n")
 	return exitStatus{code: 1}

@@ -153,6 +153,13 @@ func intPow(a, b int64) int64 {
 	return p
 }
 
+// BinArit evaluates a binary operator other than && and ||, reporting false
+// if it fails.
+func BinArit(op syntax.BinAritOperator, x, y int64) (int64, bool) {
+	n, err := binArit(op, x, y)
+	return n, err == nil
+}
+
 // binArit evaluates a binary operator in int64, as assignments store
 // the full result even where int is 32 bits wide.
 func binArit(op syntax.BinAritOperator, x, y int64) (int64, error) {

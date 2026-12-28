@@ -37,19 +37,27 @@ To use it as your login shell, add its path to `/etc/shells` and run `chsh -s /p
 ```
 bsh                      interactive shell
 bsh script.sh args...    run a script
+bsh -s args...           run what's on standard input (the default if it isn't a terminal)
 bsh -c 'cmd' [name args] run a command string ($0=name, $1...=args)
 bsh -l / --login         login shell: source /etc/profile, then ~/.config/bsh/profile, ~/.bash_profile or ~/.profile
 bsh --norc               skip ~/.config/bsh/bshrc
 bsh --rcfile FILE        use FILE instead of ~/.config/bsh/bshrc
 bsh --nohistory          don't record history
+bsh --noediting          plain input, without the line editor (also with TERM=dumb)
 ```
+
+bash's other options work too, also combined: `-e`, `-euo pipefail`, `-O extglob`,
+`+x`, `-lc 'cmd'`, `--noprofile`, `--posix` and so on. Scripts run while they
+are being read, as in bash: what follows an `exit` doesn't matter, and commands
+of a script on standard input can read the rest of it.
 
 bsh keeps its configuration in `$XDG_CONFIG_HOME/bsh` (default
 `~/.config/bsh`): interactive shells source `bshrc` there, and login shells
 `profile` (falling back to `~/.bash_profile` or `~/.profile`). `PS1`, `PS2` and `PROMPT_COMMAND` work as in
-bash (`\u \h \w \W \$ \t \n \e \[ \]`… plus `$(...)` and `$VAR`). Without
-`PS1`, bsh shows its own prompt: directory, git branch, duration of slow
-commands, and the exit status of failed ones.
+bash (`\u \h \w \W \$ \t \n \e \[ \]`… plus `$(...)` and `$VAR`, and
+`PROMPT_DIRTRIM`). Unless something sets `PS1`, bsh shows its own prompt:
+directory, git branch, duration of slow commands, and the exit status of failed
+ones. Scripts source the file which `BASH_ENV` names, if any.
 
 ## Keys
 
@@ -63,12 +71,13 @@ commands, and the exit status of failed ones.
 | `Alt‑Enter` | insert a newline (Enter also continues unfinished commands) |
 | `Ctrl‑A/E`, `Alt‑B/F` | start/end of line, word left/right |
 | `Ctrl‑W`, `Alt‑Backspace`, `Alt‑D` | delete word back / back (alnum) / forward |
-| `Ctrl‑U`, `Ctrl‑K`, `Ctrl‑Y` | kill to start / to end, yank |
+| `Ctrl‑U`, `Ctrl‑K`, `Ctrl‑Y` | kill to start / to end, yank (all of what several keys killed in a row) |
+| `Ctrl‑V` | insert the next key as it is, like a tab or an escape |
 | `Ctrl‑T`, `Ctrl‑L` | transpose, clear screen |
 | `Alt‑.` | insert the last argument of the previous command; again for older ones |
 | `Ctrl‑_`, `Ctrl‑X Ctrl‑U` | undo |
 | `Ctrl‑X Ctrl‑E` | edit the line in `$VISUAL` / `$EDITOR`, then run it |
-| `Ctrl‑C`, `Ctrl‑D` | abandon line, exit on an empty line |
+| `Ctrl‑C`, `Ctrl‑D` | abandon line, exit on an empty line (see `IGNOREEOF`) |
 | `Ctrl‑Z` (while a command runs) | stop it; `fg` / `bg` continue it |
 
 In the search panel: type to filter (all words must match), `↑/↓` select,
@@ -99,7 +108,9 @@ underlined. An unknown command gets a "did you mean" hint (define
 
 History expansion works as in bash: `!!`, `!n`, `!-n`, `!prefix`, `!?text?`,
 word designators (`!$`, `!^`, `!*`, `!!:2`, `!!:1-3`), modifiers (`:h`, `:t`,
-`:r`, `:e`) and `^old^new`. The expanded line is printed before it runs.
+`:r`, `:e`, `:p`, `:q`, `:x`, `:s/old/new/`, `:gs/old/new/`, `:&`) and `^old^new`.
+The expanded line is printed before it runs; with `shopt -s histverify`, it is
+put on the line for editing instead.
 
 Set `BSH_TERM_INTEGRATION=0` to turn off the OSC sequences, or `BSH_TITLE=0`
 to keep bsh from setting the window title.
@@ -120,6 +131,9 @@ history import [FILE...]        import ~/.bash_history and ~/.zsh_history (defau
 history stats                   totals and most-used programs
 history path                    where the history is
 ```
+
+If the file can't be used, bsh says so and keeps the history in memory
+(set `BSH_HISTFILE=/dev/null` to ask for that).
 
 bash's `fc` works on the same numbers: `fc -l [first [last]]` lists,
 `fc -s [old=new] [cmd]` runs a command again, and `fc [first [last]]`
@@ -165,13 +179,19 @@ its own process group. As in bash:
   `Ctrl‑C` interrupts it (`$?` is 130).
 - `cmd &` prints `[n] pid`; finished and stopped jobs are reported before
   the next prompt. A background job reading from the terminal is stopped.
-- `jobs [-n|-p]`, `fg [%n]`, `bg [%n]`, `kill [-SIG] %n|pid`, `kill -l`,
-  `wait`, `disown`.
+- `jobs [-lnprs]`, `fg [%n]`, `bg [%n]`, `kill [-SIG] %n|pid`, `kill -l`,
+  `wait`, `disown [-ahr]`.
 - `exit` with stopped jobs warns once (`There are stopped jobs.`); exiting
   again sends them `SIGHUP` and `SIGCONT`.
 
 Without a terminal (scripts, `-c`, `bsh -i` on a pipe) there is no job
-control, and background jobs run in the shell's process group.
+control unless `set -m` turns it on, and background jobs run in the shell's
+process group.
+
+Subshells and background jobs which aren't a single program are goroutines
+rather than processes. Their process IDs in `$!` and `BASHPID` are made up:
+they start at 4194305 and work with `wait`, `kill` and `jobs`, but other
+programs don't know them.
 
 ## Layout
 
@@ -187,8 +207,13 @@ internal/history/          log database, search, suggestions, bash/zsh/SQLite im
 ## Known limitations
 
 - Some bash builtins aren't implemented yet (`bind`, parts of `shopt`).
-  `complete -D/-E/-I` are accepted but ignored.
+  `complete -D/-E/-I` are kept and listed, but not used for completion.
+- `ulimit` in a subshell applies to the programs it starts, not to what the
+  subshell itself does. While one of them starts, the limit also holds for
+  other subshells running at the same time, whose writes may fail.
 - A job stopped with `Ctrl‑Z` while a shell function or loop runs only stops
   the program; the rest of the function or loop is abandoned rather than
   resumable with `fg`.
+- A script's background jobs end when it exits, unless they are a single
+  program: `server &` goes on, `{ sleep 1; server; } &` doesn't.
 - `set -e` in an interactive shell doesn't exit the shell on failure.

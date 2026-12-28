@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/bn4t/bsh/internal/term"
 )
@@ -183,7 +184,14 @@ func (t *terminal) edit(m *model, cmds []cmd) (Request, error) {
 				m.finish(Request{EOF: true}, "")
 				break
 			}
-			evs = append(evs, t.dec.Feed(buf[:k])...)
+			if m.verbatim && buf[0] < utf8.RuneSelf {
+				// Not a paste, which would turn \r into a newline.
+				m.update(term.Key{Name: "unknown", Text: string(buf[:1])})
+				dirty = true
+			} else {
+				evs = append(evs, t.dec.Feed(buf[:k])...)
+			}
+			m.verbatim = false
 		}
 		for _, ev := range evs {
 			if c := m.update(ev); c != nil {

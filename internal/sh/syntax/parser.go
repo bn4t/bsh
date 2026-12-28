@@ -209,7 +209,7 @@ func StopAt(word string) ParserOption {
 	if strings.ContainsAny(word, " \t\n\r") {
 		panic("stop word can't contain whitespace characters")
 	}
-	return func(p *Parser) { p.stopAt = []byte(word) }
+	return func(p *Parser) { p.stopAt = word }
 }
 
 // RecoverErrors allows the parser to skip up to a maximum number of
@@ -243,6 +243,7 @@ func NewParser(options ...ParserOption) *Parser {
 	p := &Parser{
 		lang: LangBash,
 	}
+	p.partStack, p.wordStack, p.stmtStack = p.partArray[:0], p.wordArray[:0], p.stmtArray[:0]
 	for _, opt := range options {
 		opt(p)
 	}
@@ -304,6 +305,44 @@ func (p *Parser) StmtsSeq(r io.Reader) iter.Seq2[*Stmt, error] {
 		if p.err != nil {
 			// Yield any final error from the parser.
 			yield(nil, p.err)
+		}
+	}
+}
+
+// Lines parses a program like [Parser.Parse], but yields the statements of each
+// line before it reads on, where a statement may well span more than one line.
+// Bash runs a program in the same way, so that what a line defines, such as
+// an alias, affects how the next one is parsed, and so that everything before
+// a syntax error runs. The error is yielded last, instead of the statements
+// on the line it's on.
+func (p *Parser) Lines(r io.Reader, name string) iter.Seq2[[]*Stmt, error] {
+	return func(yield func([]*Stmt, error) bool) {
+		p.reset()
+		p.f = &File{Name: name}
+		p.src = r
+		p.rune()
+		p.next()
+		var line []*Stmt
+		if !p.stmts(func(s *Stmt, err error) bool {
+			line = append(line, s)
+			if err != nil || p.tok != _Newl {
+				return true
+			}
+			stmts := p.stmtSlices.slice(line...)
+			line = line[:0]
+			return yield(stmts, nil)
+		}) {
+			return
+		}
+		if p.err == nil {
+			// EOF immediately after heredoc word so no newline to
+			// trigger the parsing error.
+			p.doHeredocs()
+		}
+		if p.err != nil {
+			yield(nil, p.err)
+		} else if len(line) > 0 {
+			yield(line, nil)
 		}
 	}
 }
@@ -521,7 +560,7 @@ func (p *Parser) Arithmetic(r io.Reader) (ArithmExpr, error) {
 // program.
 type Parser struct {
 	src io.Reader
-	bs  []byte // current chunk of read bytes
+	bs  string // the input read so far, starting with what is still needed; see [Parser.fill]
 	bsp uint   // offset within [Parser.bs] for the rune after [Parser.r]
 	r   rune   // next rune; [runeEOF] when it went past EOF, or we stopped
 	w   int    // width of [Parser.r]
@@ -579,14 +618,29 @@ type Parser struct {
 	arithmText  arithmTextState
 	arithmSeen  map[int64]arithmSeenKind // by offset
 
-	// marks counts the calls to [Parser.mark] which are open. kept has the
-	// input since the first of them which is no longer in [Parser.bs], where
-	// it goes on at keepFrom.
+	// marks counts the calls to [Parser.mark] which are open, and markFrom is
+	// the offset of the first of them, from which all input is kept.
 	marks    int
-	kept     []byte
-	keepFrom uint
+	markFrom int64
 
-	stopAt []byte
+	openHdoc bool // see [Parser.OpenHeredoc]
+
+	aliasLookup func(name string) (text string, ok bool) // see [Aliases]
+	noAliases   int                                      // how many substitutions it is in which leave aliases for later
+	aliased     bool                                     // whether there was an alias since it was last reset
+	aliasTexts  []aliasText                              // those which the next word may be in or follow
+	aliasEnd    int64                                    // offset after the last text which isn't in another
+	notAlias    int64                                    // offset after the last word which was looked up in vain
+	inserted    []insertion                              // since the first of marks
+
+	badParam bool // see [Parser.paramErr]
+	paramSgl bool // within single quotes in [paramExpDblQuoted]
+	funcName bool // after the keyword "function"
+
+	hdocStart bool // at the start of a heredoc's body
+	comSubs   int  // how many $( or <( we're in
+
+	stopAt string
 
 	recoveredErrors  int
 	recoverErrorsMax int
@@ -609,12 +663,20 @@ type Parser struct {
 	openNodes int
 	// openBquotes is how many levels of backquotes are open at the moment.
 	openBquotes int
-	// openBquoteDbls is how many of those backquote levels began inside
+	// bquoteDbls is a bit set of those backquote levels which began inside
 	// double quotes, where backslashes also escape double quotes.
-	openBquoteDbls int
+	bquoteDbls uint64
 
-	// lastBquoteEsc is how many times the last backquote token was escaped
-	lastBquoteEsc int
+	// lastBquoteEsc is how many times the last backquote token was escaped,
+	// which took lastBquoteLen backslashes.
+	lastBquoteEsc, lastBquoteLen int
+
+	// plainBs is how many of the next backslashes are to be read as they are,
+	// as they are part of a longer run. The last of them, or of the run if
+	// that's done, escapes a newline if lastBsNewl is set. With bquoteNewl,
+	// backquotes remove that newline even within single quotes.
+	plainBs                int
+	lastBsNewl, bquoteNewl bool
 
 	rxOpenParens int
 
@@ -640,12 +702,41 @@ type Parser struct {
 	// on a later line when it follows escaped newlines.
 	lineCom Pos
 
-	litBatch  []Lit
-	wordBatch []wordAlloc
+	// Nodes and the slices in them are allocated in batches.
+	lits       slab[Lit]
+	words      slab[Word]
+	paramExps  slab[ParamExp]
+	dblQuotes  slab[DblQuoted]
+	calls      slab[CallExpr]
+	stmtNodes  slab[Stmt]
+	assigns    slab[Assign]
+	redirs     slab[Redirect]
+	partSlices slab[WordPart]
+	wordSlices slab[*Word]
+	stmtSlices slab[*Stmt]
+	asgnSlices slab[*Assign]
+	rdirSlices slab[*Redirect]
 
-	readBuf [bufSize]byte
-	litBuf  [bufSize]byte
-	litBs   []byte
+	// partStack, wordStack and stmtStack collect the elements of a slice
+	// until its length is known. Nested ones go on top.
+	partStack []WordPart
+	wordStack []*Word
+	stmtStack []*Stmt
+	// What they start with, which is enough for a simple command.
+	partArray [8]WordPart
+	wordArray [8]*Word
+	stmtArray [4]*Stmt
+
+	readBuf []byte
+	srcText srcText
+
+	// inLit is set while lexing a literal, which starts at litStart in bs.
+	// It is a substring of the input, so that it needs no copy, unless
+	// litCopy is set because it lacks bytes which are in the input, such as
+	// escaped newlines. In that case, litBs holds the literal so far.
+	inLit, litCopy bool
+	litStart       uint
+	litBs          []byte
 }
 
 // Incomplete reports whether the parser needs more input bytes
@@ -656,10 +747,8 @@ type Parser struct {
 func (p *Parser) Incomplete() bool {
 	// If there are any open nodes, we need to finish them.
 	// If we're constructing a literal, we need to finish it.
-	return p.openNodes > 0 || len(p.litBs) > 0
+	return p.openNodes > 0 || p.inLit && p.litLen() > 0
 }
-
-const bufSize = 1 << 10
 
 // maxNesting is how deeply statements, words, and expressions may be nested,
 // so that a small input cannot overflow the Go stack when recursively parsing
@@ -682,7 +771,7 @@ func (p *Parser) leaveNode() { p.openNodes-- }
 func (p *Parser) reset() {
 	p.tok, p.val = illegalTok, ""
 	p.eqlOffs = 0
-	p.bs, p.bsp = nil, 0
+	p.bs, p.bsp = "", 0
 	p.offs, p.line, p.col = 0, max(p.startLine, 1), 1
 	p.escNewlPos, p.escNewlEnd = Pos{}, -1
 	p.r, p.w = 0, 0
@@ -692,14 +781,25 @@ func (p *Parser) reset() {
 	p.openNodes = 0
 	p.recoveredErrors = 0
 	p.arithmText, p.arithmSeen, p.marks = arithmTextState{}, nil, 0
+	p.badParam, p.paramSgl, p.hdocStart, p.comSubs = false, false, false, 0
+	p.openHdoc = false
+	p.aliasTexts, p.aliasEnd, p.notAlias, p.inserted = p.aliasTexts[:0], 0, -1, nil
 	p.heredocs, p.buriedHdocs = p.heredocs[:0], 0
 	p.hdocStops = nil
 	p.openBquotes = 0
-	p.openBquoteDbls = 0
+	p.bquoteDbls = 0
+	p.plainBs, p.lastBsNewl, p.bquoteNewl = 0, false, false
 	p.accComs, p.curComs = nil, &p.accComs
-	p.litBatch = nil
-	p.wordBatch = nil
-	p.litBs = nil
+	// Drop what is left of the batches, as it would keep the last program alive.
+	p.lits, p.words, p.paramExps, p.dblQuotes = slab[Lit]{}, slab[Word]{}, slab[ParamExp]{}, slab[DblQuoted]{}
+	p.calls, p.stmtNodes, p.assigns, p.redirs = slab[CallExpr]{}, slab[Stmt]{}, slab[Assign]{}, slab[Redirect]{}
+	p.partSlices, p.wordSlices, p.stmtSlices = slab[WordPart]{}, slab[*Word]{}, slab[*Stmt]{}
+	p.asgnSlices, p.rdirSlices = slab[*Assign]{}, slab[*Redirect]{}
+	clear(p.partStack[:cap(p.partStack)])
+	clear(p.wordStack[:cap(p.wordStack)])
+	clear(p.stmtStack[:cap(p.stmtStack)])
+	p.partStack, p.wordStack, p.stmtStack = p.partStack[:0], p.wordStack[:0], p.stmtStack[:0]
+	p.inLit, p.litCopy = false, false
 }
 
 // nextPos returns the position of the next rune, [Parser.r].
@@ -742,54 +842,34 @@ func (p *Parser) litEnd(pos Pos) Pos {
 }
 
 func (p *Parser) lit(pos Pos, val string) *Lit {
-	if len(p.litBatch) == 0 {
-		p.litBatch = make([]Lit, 32)
-	}
-	l := &p.litBatch[0]
-	p.litBatch = p.litBatch[1:]
+	l := p.lits.new()
 	l.ValuePos = pos
 	l.ValueEnd = p.litEnd(pos)
 	l.Value = val
 	return l
 }
 
-type wordAlloc struct {
-	word  Word
-	parts [1]WordPart
-}
-
-func (p *Parser) allocWord() *wordAlloc {
-	if len(p.wordBatch) == 0 {
-		p.wordBatch = make([]wordAlloc, 32)
-	}
-	alloc := &p.wordBatch[0]
-	p.wordBatch = p.wordBatch[1:]
-	return alloc
-}
-
 func (p *Parser) wordAnyNumber() *Word {
-	alloc := p.allocWord()
-	w := &alloc.word
-	w.Parts = p.wordParts(alloc.parts[:0])
+	w := p.words.new()
+	w.Parts = p.wordParts()
 	return w
 }
 
 func (p *Parser) wordOne(part WordPart) *Word {
-	alloc := p.allocWord()
-	w := &alloc.word
-	w.Parts = alloc.parts[:1]
-	w.Parts[0] = part
+	w := p.words.new()
+	w.Parts = p.partSlices.slice(part)
 	return w
 }
 
-func (p *Parser) call(w *Word) *CallExpr {
-	var alloc struct {
-		ce CallExpr
-		ws [4]*Word
-	}
-	ce := &alloc.ce
-	ce.Args = alloc.ws[:1]
-	ce.Args[0] = w
+func (p *Parser) newStmt(pos Pos) *Stmt {
+	s := p.stmtNodes.new()
+	s.Position = pos
+	return s
+}
+
+func (p *Parser) call(args ...*Word) *CallExpr {
+	ce := p.calls.new()
+	ce.Args = p.wordSlices.slice(args...)
 	return ce
 }
 
@@ -829,18 +909,23 @@ const (
 	paramExpSlice
 	paramExpRepl
 	paramExpExp
+	// paramExpDblQuoted is like paramExpExp, but for an operand such as the
+	// word in "${x:-word}", which Bash treats like the rest of the string.
+	// Single quotes in it are literal, although `}` doesn't end it in them.
+	paramExpDblQuoted
 	arrayElems
 	// arithmTextQuote is the text of an arithmetic expression, which is like
 	// a double-quoted string; see [ArithmText].
 	arithmTextQuote
 
 	allKeepSpaces = runeByRune | paramExpRepl | dblQuotes | hdocBody |
-		hdocBodyTabs | paramExpExp | zshSubscript | arithmTextQuote
+		hdocBodyTabs | paramExpExp | paramExpDblQuoted | zshSubscript | arithmTextQuote
 	allRegTokens = noState | subCmd | subCmdBckquo | subCmdBraces |
 		hdocWord | switchCase | arrayElems | testExpr
 	allArithmExpr = arithmExpr | arithmExprLet | arithmExprCmd |
 		paramExpArithm | paramExpSlice
-	allParamExp = paramExpArithm | paramExpSlice | paramExpRepl | paramExpExp
+	allDblQuoted = dblQuotes | hdocBody | hdocBodyTabs | paramExpDblQuoted | arithmTextQuote
+	allParamExp  = paramExpArithm | paramExpSlice | paramExpRepl | paramExpExp | paramExpDblQuoted
 )
 
 type saveState struct {
@@ -895,6 +980,8 @@ func unquotedWordPart(buf []byte, wp WordPart, quotes bool) (_ []byte, quoted bo
 	case *SglQuoted:
 		buf = append(buf, []byte(wp.Value)...)
 		quoted = true
+	case *ParamExp: // not expanded, as in <<$x
+		buf = append(append(buf, '$'), wp.Param.Value...)
 	case *DblQuoted:
 		for _, wp2 := range wp.Parts {
 			buf, _ = unquotedWordPart(buf, wp2, true)
@@ -929,8 +1016,10 @@ func (p *Parser) doHeredocs() {
 		if quoted {
 			r.Hdoc = p.quotedHdocWord()
 		} else {
+			p.hdocStart = true
 			p.next()
 			r.Hdoc = p.getWord()
+			p.hdocStart = false
 		}
 		if p.hdocStops[len(p.hdocStops)-1] == nil {
 			r.ClosePos = p.hdocClosePos
@@ -944,6 +1033,7 @@ func (p *Parser) doHeredocs() {
 
 // unclosedHdoc handles a heredoc which ended without its closing word.
 func (p *Parser) unclosedHdoc(r *Redirect) {
+	p.openHdoc = p.openHdoc || p.r == runeEOF
 	// Like mksh, reject an unclosed heredoc;
 	// other shells end it at EOF or a closing backquote.
 	if p.lang.in(LangMirBSDKorn) {
@@ -1034,10 +1124,12 @@ func (p *Parser) followStmts(left string, lpos Pos, stops ...string) ([]*Stmt, [
 	// * [LangZsh]: "A list is a sequence of zero or more sublists...".
 	// * [LangMirBSDKorn]: "Lists of commands can be created by separating pipelines...";
 	//   note that the man page is not explicit, but the shell clearly allows e.g. `{ }`.
-	if p.got(semicolon) {
+	if p.tok == semicolon {
 		if p.lang.in(LangZsh | LangMirBSDKorn) {
+			p.next()
 			return nil, nil // allow an empty list
 		}
+		// Without reading on, as no further input makes it right.
 		p.followErr(lpos, left, noQuote("a statement list"))
 		return nil, nil
 	}
@@ -1135,6 +1227,10 @@ func IsIncomplete(err error) bool {
 	perr, ok := err.(ParseError)
 	return ok && perr.Incomplete
 }
+
+// OpenHeredoc reports whether the input which was last parsed ended within a
+// here-document. That is no error, but an interactive shell reads on.
+func (p *Parser) OpenHeredoc() bool { return p.openHdoc }
 
 // TODO(v4): redo with a [LangVariant] argument.
 // Perhaps offer an iterator version as well.
@@ -1303,6 +1399,10 @@ loop:
 		if !newLine && !gotEnd && unsepEnds {
 			break
 		}
+		if (newLine || gotEnd) && p.expandAlias() && (p.tok == _Newl || p.tok == _EOF) {
+			gotEnd = true
+			continue // the text was empty, or a comment
+		}
 		switch p.tok {
 		case _LitWord:
 			for _, stop := range stops {
@@ -1347,13 +1447,14 @@ loop:
 }
 
 func (p *Parser) stmtList(stops ...string) ([]*Stmt, []Comment) {
-	var stmts []*Stmt
 	var last []Comment
-	fn := func(s *Stmt, err error) bool {
-		stmts = append(stmts, s)
+	base := len(p.stmtStack)
+	p.stmts(func(s *Stmt, err error) bool {
+		p.stmtStack = append(p.stmtStack, s)
 		return true
-	}
-	p.stmts(fn, stops...)
+	}, stops...)
+	stmts := p.stmtSlices.slice(p.stmtStack[base:]...)
+	p.stmtStack = p.stmtStack[:base]
 	split := len(p.accComs)
 	if p.tok == _LitWord && (p.val == "elif" || p.val == "else" || p.val == "fi") {
 		// Split the comments, so that any aligned with an opening token
@@ -1413,24 +1514,29 @@ func (p *Parser) getLit() *Lit {
 	return nil
 }
 
-func (p *Parser) wordParts(wps []WordPart) []WordPart {
-	defer func(old bool) { p.wordCont = old }(p.wordCont)
+// wordParts parses the parts of a word, which are none if there isn't one.
+// Any parts of it which were parsed already come first.
+func (p *Parser) wordParts(first ...WordPart) []WordPart {
+	old := p.wordCont
 	p.wordCont = true
+	base := len(p.partStack)
+	p.partStack = append(p.partStack, first...)
 	for {
 		p.enterNode()
 		n := p.wordPart()
 		p.leaveNode()
 		if n == nil {
-			if len(wps) == 0 {
-				return nil // normalize empty lists into nil
-			}
-			return wps
+			break
 		}
-		wps = append(wps, n)
+		p.partStack = append(p.partStack, n)
 		if p.spaced {
-			return wps
+			break
 		}
 	}
+	p.wordCont = old
+	parts := p.partSlices.slice(p.partStack[base:]...)
+	p.partStack = p.partStack[:base]
+	return parts
 }
 
 func (p *Parser) ensureNoNested(pos Pos) {
@@ -1460,8 +1566,10 @@ func (p *Parser) wordPart() WordPart {
 			}
 			old := p.preNested(subCmdBraces)
 			p.rune() // don't tokenize '|'
+			p.noAliases++
 			p.next()
 			cs.Stmts, cs.Last = p.stmtList("}")
+			p.noAliases--
 			p.postNested(old)
 			cs.Right = p.matchedRsrv(cs.Left, dollBrace, rightBrace)
 			return cs
@@ -1500,8 +1608,10 @@ func (p *Parser) wordPart() WordPart {
 				p.postNested(old)
 				cs := &CmdSubst{Left: ar.Left}
 				old := p.preNested(subCmd)
+				p.noAliases++
 				p.secondParen(posAddCol(ar.Left, 2))
 				cs.Stmts, cs.Last = p.stmtList()
+				p.noAliases--
 				p.postNested(old)
 				cs.Right = p.matched(cs.Left, dollParen, rightParen)
 				return cs
@@ -1520,7 +1630,9 @@ func (p *Parser) wordPart() WordPart {
 			p.next()
 			return l
 		}
-		p.ensureNoNested(pe.Dollar)
+		if !p.lang.in(langBashLike) { // else it's the text itself, as in <<$x
+			p.ensureNoNested(pe.Dollar)
+		}
 		return pe
 	case assgnParen:
 		p.checkLang(p.pos, LangZsh, `%#q process substitutions`, p.tok)
@@ -1529,8 +1641,12 @@ func (p *Parser) wordPart() WordPart {
 		p.ensureNoNested(p.pos)
 		ps := &ProcSubst{Op: ProcOperator(p.tok), OpPos: p.pos}
 		old := p.preNested(subCmd)
+		p.comSubs++
+		p.noAliases++
 		p.next()
 		ps.Stmts, ps.Last = p.stmtList()
+		p.noAliases--
+		p.comSubs--
 		p.postNested(old)
 		ps.Rparen = p.matched(ps.OpPos, token(ps.Op), rightParen)
 		return ps
@@ -1551,7 +1667,9 @@ func (p *Parser) wordPart() WordPart {
 				p.next()
 				return sq
 			case escNewl:
-				p.litBs = append(p.litBs, '\\', '\n')
+				if !p.bquoteNewl {
+					p.litAppend("\\\n")
+				}
 			case runeEOF:
 				p.tok = _EOF
 				if p.recoverError() {
@@ -1561,6 +1679,7 @@ func (p *Parser) wordPart() WordPart {
 				p.quoteErr(sq.Pos(), sglQuote)
 				return nil
 			}
+			p.skipPlain(plainSquote)
 		}
 	case dblQuote, dollDblQuote:
 		if p.quote == dblQuotes {
@@ -1575,10 +1694,12 @@ func (p *Parser) wordPart() WordPart {
 		p.ensureNoNested(p.pos)
 		cs := &CmdSubst{Left: p.pos, Backquotes: true}
 		old := p.preNested(subCmdBckquo)
-		p.openBquotes++
 		if old.quote == dblQuotes {
-			p.openBquoteDbls++
+			p.bquoteDbls |= 1 << p.openBquotes
 		}
+		p.openBquotes++
+		aliased := p.aliased
+		p.aliased = false
 
 		// The lexer didn't call p.rune for us, so that it could have
 		// the right p.openBquotes to properly handle backslashes.
@@ -1598,10 +1719,10 @@ func (p *Parser) wordPart() WordPart {
 		}
 		p.heredocs = p.heredocs[:p.buriedHdocs]
 		p.postNested(old)
+		cs.Aliased = p.aliased
+		p.aliased = p.aliased || aliased
 		p.openBquotes--
-		if old.quote == dblQuotes {
-			p.openBquoteDbls--
-		}
+		p.bquoteDbls &^= 1 << p.openBquotes
 		// Like above, the lexer didn't call p.rune for us.
 		p.rune()
 		cs.Right = p.closedQuote(cs.Pos(), bckQuote)
@@ -1654,6 +1775,20 @@ func (p *Parser) wordPart() WordPart {
 				if lparens--; lparens == 0 {
 					break globLoop
 				}
+			case '\\':
+				p.rune()
+			case '\'', '"':
+				for quote := r; ; {
+					r = p.rune()
+					if r == '\\' && quote == '"' {
+						p.rune()
+					} else if r == quote || r == runeEOF {
+						break
+					}
+				}
+				if r == runeEOF {
+					break globLoop
+				}
 			}
 		}
 		eg.Pattern = p.lit(posAddCol(eg.OpPos, 2), p.endLit())
@@ -1671,25 +1806,24 @@ func (p *Parser) wordPart() WordPart {
 func (p *Parser) cmdSubst() *CmdSubst {
 	cs := &CmdSubst{Left: p.pos}
 	old := p.preNested(subCmd)
+	p.comSubs++
+	p.noAliases++
 	p.next()
 	cs.Stmts, cs.Last = p.stmtList()
+	p.noAliases--
+	p.comSubs--
 	p.postNested(old)
 	cs.Right = p.matched(cs.Left, dollParen, rightParen)
 	return cs
 }
 
 func (p *Parser) dblQuoted() *DblQuoted {
-	alloc := &struct {
-		quoted DblQuoted
-		parts  [1]WordPart
-	}{
-		quoted: DblQuoted{Left: p.pos, Dollar: p.tok == dollDblQuote},
-	}
-	q := &alloc.quoted
+	q := p.dblQuotes.new()
+	q.Left, q.Dollar = p.pos, p.tok == dollDblQuote
 	old := p.quote
 	p.quote = dblQuotes
 	p.next()
-	q.Parts = p.wordParts(alloc.parts[:0])
+	q.Parts = p.wordParts()
 	p.quote = old
 	q.Right = p.closedQuote(q.Pos(), dblQuote)
 	return q
@@ -1700,18 +1834,62 @@ func (p *Parser) dblQuoted() *DblQuoted {
 // does not form a valid parameter expansion, in which case it should be parsed
 // as a literal.
 func (p *Parser) paramExp() *ParamExp {
+	if p.tok == dollar || !p.arithmTexts || !p.lang.in(langBashLike) {
+		return p.parseParamExp()
+	}
+	// Like bash, only fail a bad substitution such as ${x y} once it's
+	// expanded. Its source is kept to find where it ends.
+	if p.marks == 0 {
+		p.inserted = p.inserted[:0]
+		p.markFrom = p.offs + int64(p.bsp-min(p.bsp, uint(p.w)))
+	}
+	p.marks++
+	defer p.unmark()
+	left, old := p.pos, p.quote
+	offs, r, w, line, col := p.offs+int64(p.bsp), p.r, p.w, p.line, p.col
+	plainBs, lastBsNewl, inserted := p.plainBs, p.lastBsNewl, len(p.inserted)
+	pe := p.parseParamExp()
+	if !p.badParam {
+		return pe
+	}
+	p.badParam, p.err = false, nil
+	if len(p.inserted) == inserted {
+		p.bsp = uint(offs - p.offs)
+	}
+	p.r, p.w, p.line, p.col = r, w, line, col
+	p.plainBs, p.lastBsNewl = plainBs, lastBsNewl
+	p.inLit, p.litCopy = false, false
+	pe = p.paramExps.new()
+	pe.Dollar = left
+	return p.badParamExp(pe, old)
+}
+
+// paramErr is like [Parser.posErr] for what makes for a bad substitution,
+// which [Parser.paramExp] may recover from.
+func (p *Parser) paramErr(pos Pos, format string, args ...any) {
+	p.badParam = p.badParam || p.err == nil
+	p.posErr(pos, format, args...)
+}
+
+// checkParamLang is like [Parser.checkLang] with [Parser.paramErr].
+func (p *Parser) checkParamLang(pos Pos, langSet LangVariant, format string, args ...any) {
+	if !p.lang.in(langSet) {
+		p.badParam = p.badParam || p.err == nil
+		p.checkLang(pos, langSet, format, args...)
+	}
+}
+
+func (p *Parser) parseParamExp() *ParamExp {
 	old := p.quote
 	p.quote = runeByRune
 	// [ParamExp.Short] means we are parsing $exp rather than ${exp}.
-	pe := &ParamExp{
-		Dollar: p.pos,
-		Short:  p.tok == dollar,
-	}
+	pe := p.paramExps.new()
+	pe.Dollar, pe.Short = p.pos, p.tok == dollar
 	if !pe.Short && p.lang.in(langBashLike) && p.badParamStart() {
 		return p.badParamExp(pe, old)
 	}
 	if !pe.Short && p.r == '(' {
-		p.checkLang(pe.Pos(), LangZsh, `parameter expansion flags`)
+		p.checkParamLang(pe.Pos(), LangZsh, `parameter expansion flags`)
 		pe.Flags = p.zshFlags()
 	}
 	// Zsh-only prefixes that change how the parameter is expanded.
@@ -1763,17 +1941,17 @@ zshPrefixLoop:
 			}
 		case '%':
 			if !pe.Short && p.paramNameStart(pe) {
-				p.checkLang(pe.Pos(), LangMirBSDKorn, "`${%%foo}`")
+				p.checkParamLang(pe.Pos(), LangMirBSDKorn, "`${%%foo}`")
 				pe.Width = true
 			}
 		case '!':
 			if !pe.Short && p.paramNameStart(pe) {
-				p.checkLang(pe.Pos(), langBashLike|LangMirBSDKorn, "`${!foo}`")
+				p.checkParamLang(pe.Pos(), langBashLike|LangMirBSDKorn, "`${!foo}`")
 				pe.Excl = true
 			}
 		case '+':
 			if p.paramNameStart(pe) {
-				p.checkLang(pe.Pos(), LangZsh, "`${+foo}`")
+				p.checkParamLang(pe.Pos(), LangZsh, "`${+foo}`")
 				pe.IsSet = true
 			}
 		}
@@ -1797,17 +1975,17 @@ zshPrefixLoop:
 	// Index expressions like ${foo[1]}. Note that expansion suffixes can be combined,
 	// like ${foo[@]//replace/with}.
 	if p.r == '[' {
-		p.checkLang(p.nextPos(), langBashLike|LangMirBSDKorn|LangZsh, "arrays")
+		p.checkParamLang(p.nextPos(), langBashLike|LangMirBSDKorn|LangZsh, "arrays")
 		// In zsh some of these like ${@[-1]} or ${*[1,3]} work,
 		// so we don't do this sort of check at all.
 		if !p.lang.in(LangZsh) && pe.Param != nil && !ValidName(pe.Param.Value) {
-			p.posErr(p.nextPos(), "cannot index a special parameter name")
+			p.paramErr(p.nextPos(), "cannot index a special parameter name")
 		}
 		p.pos = p.nextPos()
 		p.rune()
 		pe.Index = p.eitherIndex()
 		for p.r == '[' {
-			p.checkLang(p.nextPos(), LangZsh, "multiple subscripts")
+			p.checkParamLang(p.nextPos(), LangZsh, "multiple subscripts")
 			p.pos = p.nextPos()
 			p.rune()
 			pe.Subscripts = append(pe.Subscripts, p.eitherIndex())
@@ -1823,14 +2001,14 @@ zshPrefixLoop:
 		return pe
 	}
 	if p.tok != _EOF && (pe.Length || pe.Width || pe.IsSet) {
-		p.curErr("cannot combine multiple parameter expansion operators")
+		p.paramErr(p.pos, "cannot combine multiple parameter expansion operators")
 	}
 	switch p.tok {
 	case slash, dblSlash: // pattern search and replace
-		p.checkLang(p.pos, langBashLike|LangMirBSDKorn|LangZsh, "search and replace")
+		p.checkParamLang(p.pos, langBashLike|LangMirBSDKorn|LangZsh, "search and replace")
 		pe.Repl = &Replace{All: p.tok == dblSlash}
 		p.quote = paramExpRepl
-		p.next()
+		p.next() // In Bash, a slash right after the operator is in the pattern.
 		pe.Repl.Orig = p.getWord()
 		p.quote = paramExpExp
 		if p.got(slash) {
@@ -1862,11 +2040,12 @@ zshPrefixLoop:
 			p.next()
 			return pe
 		}
-		p.checkLang(p.pos, langBashLike|LangMirBSDKorn|LangZsh, "slicing")
+		p.checkParamLang(p.pos, langBashLike|LangMirBSDKorn|LangZsh, "slicing")
 		pe.Slice = &Slice{}
 		colonPos := p.pos
 		p.quote = paramExpSlice
 		if p.r == '}' {
+			p.badParam = p.err == nil
 			p.next()
 			p.followErrExp(colonPos, colon)
 		} else {
@@ -1893,35 +2072,35 @@ zshPrefixLoop:
 		p.matchedArithm(pe.Dollar, dollBrace, rightBrace)
 		return pe
 	case caret, dblCaret, comma, dblComma: // upper/lower case
-		p.checkLang(p.pos, langBashLike, "this expansion operator")
-		pe.Exp = p.paramExpExp()
+		p.checkParamLang(p.pos, langBashLike, "this expansion operator")
+		pe.Exp = p.paramExpExp(old)
 	case at, star:
 		switch {
 		case p.tok == star && !pe.Excl:
-			p.curErr("not a valid parameter expansion operator: %#q", p.tok)
+			p.paramErr(p.pos, "not a valid parameter expansion operator: %#q", p.tok)
 		case pe.Excl && p.r == '}':
-			p.checkLang(pe.Pos(), langBashLike, "`${!foo%s}`", p.tok)
+			p.checkParamLang(pe.Pos(), langBashLike, "`${!foo%s}`", p.tok)
 			pe.Names = ParNamesOperator(p.tok)
 			p.next()
 		case p.tok == at:
-			p.checkLang(p.pos, langBashLike|LangMirBSDKorn, "this expansion operator")
+			p.checkParamLang(p.pos, langBashLike|LangMirBSDKorn, "this expansion operator")
 			fallthrough
 		default:
-			pe.Exp = p.paramExpExp()
+			pe.Exp = p.paramExpExp(old)
 		}
 	case plus, colPlus, minus, colMinus, quest, colQuest, assgn, colAssgn,
 		perc, dblPerc, hash, dblHash, colHash, colPipe, colStar:
-		pe.Exp = p.paramExpExp()
+		pe.Exp = p.paramExpExp(old)
 	case _EOF:
 	default:
 		if paramNameRune(tokRune) {
 			if pe.Param != nil {
-				p.curErr("%#q cannot be followed by a word", pe.Param.Value)
+				p.paramErr(p.pos, "%#q cannot be followed by a word", pe.Param.Value)
 			} else {
-				p.curErr("nested parameter expansion cannot be followed by a word")
+				p.paramErr(p.pos, "nested parameter expansion cannot be followed by a word")
 			}
 		} else {
-			p.curErr("not a valid parameter expansion operator: %#q", string(tokRune))
+			p.paramErr(p.pos, "not a valid parameter expansion operator: %#q", string(tokRune))
 		}
 	}
 	if p.tok != _EOF && p.tok != rightBrace {
@@ -1952,8 +2131,11 @@ func (p *Parser) badParamStart() bool {
 // matching '}', into [ParamExp.Bad].
 func (p *Parser) badParamExp(pe *ParamExp, oldQuote quoteState) *ParamExp {
 	depth := 0
-	inSingle := false
+	inSingle, inDouble := false, false
+	var last rune
 	for p.newLit(p.r); ; p.rune() {
+		dollar := last == '$'
+		last = p.r
 		switch p.r {
 		case runeEOF:
 			p.endLit()
@@ -1966,13 +2148,19 @@ func (p *Parser) badParamExp(pe *ParamExp, oldQuote quoteState) *ParamExp {
 				p.rune()
 			}
 		case '\'':
-			inSingle = !inSingle
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle && oldQuote&allDblQuoted == 0 {
+				inDouble = !inDouble
+			}
 		case '{':
-			if !inSingle {
+			if dollar && !inSingle && !inDouble { // only a nested expansion
 				depth++
 			}
 		case '}':
-			if inSingle {
+			if inSingle || inDouble {
 				continue
 			}
 			if depth > 0 {
@@ -2019,7 +2207,7 @@ func (p *Parser) nestedParameterStart(pe *ParamExp) (left token, quotePos Pos) {
 	switch p1 := p.peek(); p1 {
 	case '{', '(':
 		p.pos = p.nextPos()
-		p.checkLang(p.pos, LangZsh, "nested parameter expansions")
+		p.checkParamLang(p.pos, LangZsh, "nested parameter expansions")
 		if p.err != nil {
 			return illegalTok, Pos{}
 		}
@@ -2046,13 +2234,13 @@ func (p *Parser) paramExpParameter(pe *ParamExp) *ParamExp {
 		case dollParen: // ${#$(nested command)}
 			wp = p.cmdSubst()
 		default: // dollar
-			p.posErr(pe.Pos(), "invalid nested parameter expansion")
+			p.paramErr(pe.Pos(), "invalid nested parameter expansion")
 		}
 		if quotePos.IsValid() {
 			if p.r != '"' {
 				p.tok = p.paramToken(p.r)
 				if p.tok == illegalTok {
-					p.posErr(pe.Pos(), "invalid nested parameter expansion")
+					p.paramErr(pe.Pos(), "invalid nested parameter expansion")
 				} else {
 					p.quoteErr(quotePos, dblQuote)
 				}
@@ -2106,7 +2294,7 @@ func (p *Parser) paramExpParameter(pe *ParamExp) *ParamExp {
 					// Zsh allows omitting the parameter name, e.g. ${:-word}.
 					return pe
 				}
-				p.posErr(pos, "invalid parameter name")
+				p.paramErr(pos, "invalid parameter name")
 			}
 		}
 		pe.Param = p.lit(pos, p.val)
@@ -2114,26 +2302,36 @@ func (p *Parser) paramExpParameter(pe *ParamExp) *ParamExp {
 	return pe
 }
 
-func (p *Parser) paramExpExp() *Expansion {
+// paramExpExp parses an operator and its operand, where outer is the state
+// which the parameter expansion is in.
+func (p *Parser) paramExpExp(outer quoteState) *Expansion {
 	op := ParExpOperator(p.tok)
 	switch op {
 	case MatchEmpty, ArrayExclude, ArrayIntersect:
-		p.checkLang(p.pos, LangZsh, "${name%sarg}", op)
+		p.checkParamLang(p.pos, LangZsh, "${name%sarg}", op)
 	}
 	p.quote = paramExpExp
+	switch op {
+	case AlternateUnset, AlternateUnsetOrNull, DefaultUnset, DefaultUnsetOrNull,
+		AssignUnset, AssignUnsetOrNull: // but not the message after `?`
+		if outer&allDblQuoted != 0 && p.lang.in(langBashLike) {
+			defer func(old bool) { p.paramSgl = old }(p.paramSgl)
+			p.quote, p.paramSgl = paramExpDblQuoted, false
+		}
+	}
 	p.next()
 	if op == OtherParamOps {
 		if !p.tok.isLit() {
-			p.curErr("@ expansion operator requires a literal")
+			p.paramErr(p.pos, "@ expansion operator requires a literal")
 		}
 		switch p.val {
 		case "a", "k", "u", "A", "E", "K", "L", "P", "U":
-			p.checkLang(p.pos, langBashLike, "this expansion operator")
+			p.checkParamLang(p.pos, langBashLike, "this expansion operator")
 		case "#":
-			p.checkLang(p.pos, LangMirBSDKorn, "this expansion operator")
+			p.checkParamLang(p.pos, LangMirBSDKorn, "this expansion operator")
 		case "Q":
 		default:
-			p.curErr("invalid @ expansion operator %#q", p.val)
+			p.paramErr(p.pos, "invalid @ expansion operator %#q", p.val)
 		}
 	}
 	return &Expansion{Op: op, Word: p.getWord()}
@@ -2144,15 +2342,17 @@ func (p *Parser) eitherIndex() ArithmExpr {
 	if p.lang.in(LangZsh) {
 		return p.zshSubscript(lpos)
 	}
-	if p.arithmTexts && p.lang == LangBash {
+	texts := p.arithmTexts && p.lang == LangBash
+	if texts {
 		// An empty subscript is an error once it is used, and a blank one
 		// is an index of zero, or an associative array key.
 		start := p.nextPos()
 		n := 0
-		for bs := p.bs[int(p.bsp)-p.w:]; n < len(bs) && (bs[n] == ' ' || bs[n] == '\t'); n++ {
+		for r := int(p.r); r == ' ' || r == '\t'; n++ {
+			r = p.peekAt(n)
 		}
-		if blank := p.bs[int(p.bsp)-p.w:]; n < len(blank) && blank[n] == ']' {
-			val := string(blank[:n])
+		if n == 0 && p.r == ']' || n > 0 && p.peekAt(n-1) == ']' {
+			val := p.bs[p.bsp-uint(p.w):][:n]
 			for range n {
 				p.rune()
 			}
@@ -2167,95 +2367,88 @@ func (p *Parser) eitherIndex() ArithmExpr {
 			return &Word{Parts: []WordPart{&Lit{ValuePos: start, ValueEnd: posAddCol(start, n), Value: val}}}
 		}
 	}
-	if p.lang.in(langBashLike) && p.subscriptNotArithm() {
-		// Like an associative array key such as h[foo.bar] or h[a b],
-		// which Bash only evaluates as arithmetic for an indexed array.
-		if p.arithmTexts {
-			x := p.arithmTextUntil(arithmEndBrack)
-			old := p.quote
-			p.quote = paramExpArithm
-			p.next()
-			p.quote = old
-			p.matchedArithm(lpos, leftBrack, rightBrack)
-			return x
-		}
-		old, oldDepth := p.quote, p.zshSubDepth
-		p.quote, p.zshSubDepth = zshSubscript, 0
-		p.next()
-		w := p.getWord()
-		p.quote, p.zshSubDepth = old, oldDepth
-		p.matchedArithm(lpos, leftBrack, rightBrack)
-		if w == nil {
-			p.followErrExp(lpos, leftBrack)
-			return nil
-		}
-		return w
-	}
 	old := p.quote
 	p.quote = paramExpArithm
-	p.next()
-	if p.tok == star || p.tok == at {
-		p.tok, p.val = _LitWord, p.tok.String()
+	parse := func() (ArithmExpr, bool) {
+		p.next()
+		if p.tok == star || p.tok == at {
+			p.tok, p.val = _LitWord, p.tok.String()
+		}
+		x := p.followArithm(leftBrack, lpos)
+		return x, p.tok == rightBrack
 	}
-	expr := p.followArithm(leftBrack, lpos)
+	// The key of an associative array, such as h[foo.bar] or h[a b],
+	// doesn't have to be arithmetic, unlike an index.
+	var x ArithmExpr
+	switch {
+	case !p.lang.in(langBashLike), p.simpleSubscript():
+		x, _ = parse()
+	case texts:
+		x = p.arithmOr(arithmEndBrack, parse)
+	default:
+		x = p.wordSubscriptOr(lpos, parse)
+	}
 	p.quote = old
 	p.matchedArithm(lpos, leftBrack, rightBrack)
-	return expr
+	return x
 }
 
-// subscriptNotArithm reports whether the subscript starting at [Parser.r]
-// does not parse as an arithmetic expression, so that it is parsed as a word
-// like Bash does for associative arrays. It looks ahead in the bytes read so
-// far, and a subscript which goes past them is parsed as arithmetic.
-func (p *Parser) subscriptNotArithm() bool {
-	start := int(p.bsp) - p.w
-	if p.r == runeEOF || start < 0 {
+// simpleSubscript reports whether the subscript starting at [Parser.r] is
+// just a name, number, variable, or either of the lists "@" and "*",
+// and thus does parse as arithmetic.
+func (p *Parser) simpleSubscript() bool {
+	r, i := p.r, 0
+	next := func() {
+		r = rune(p.peekAt(i))
+		i++
+	}
+	switch r {
+	case '@', '*':
+		next()
+		return r == ']'
+	case '$':
+		next()
+	}
+	if !paramNameRune(r) {
 		return false
 	}
-	bs := p.bs[start:]
-	depth := 0
-	var quote byte
-	for i := 0; i < len(bs); i++ {
-		switch b := bs[i]; {
-		case quote == '\'':
-			if b == '\'' {
-				quote = 0
-			}
-		case b == '\\':
-			i++
-		case quote == '"':
-			if b == '"' {
-				quote = 0
-			}
-		case b == '\'' || b == '"':
-			quote = b
-		case b == '\n':
-			return false
-		case b == '[':
-			depth++
-		case b == ']' && depth > 0:
-			depth--
-		case b == ']':
-			raw := string(bs[:i])
-			if strings.TrimSpace(raw) == "" {
-				return false
-			}
-			// Parse it as eitherIndex would.
-			q := NewParser(Variant(p.lang))
-			q.reset()
-			q.f = &File{}
-			q.src = strings.NewReader(raw + "]")
-			q.rune()
-			q.quote = paramExpArithm
-			q.next()
-			if q.tok == star || q.tok == at {
-				q.tok, q.val = _LitWord, q.tok.String()
-			}
-			q.followArithm(leftBrack, Pos{})
-			return q.err != nil || q.tok != rightBrack
-		}
+	for paramNameRune(r) {
+		next()
 	}
-	return false
+	return r == ']'
+}
+
+// wordSubscriptOr is like [Parser.arithmOr] for a subscript, but it results
+// in a word rather than in [*ArithmText] if the subscript isn't arithmetic.
+func (p *Parser) wordSubscriptOr(lpos Pos, parse func() (ArithmExpr, bool)) ArithmExpr {
+	offs := p.offs + int64(p.bsp)
+	mark := p.mark()
+	defer p.unmark()
+	var err error
+	if p.arithmSeen[offs] == 0 {
+		x, ok := parse()
+		if ok && p.err == nil {
+			return x
+		}
+		if err = p.err; !p.rewind(mark) {
+			return x
+		}
+		p.setArithmSeen(offs, arithmSeenText)
+	}
+	old, oldDepth := p.quote, p.zshSubDepth
+	p.quote, p.zshSubDepth = zshSubscript, 0
+	p.next()
+	w := p.getWord()
+	p.quote, p.zshSubDepth = old, oldDepth
+	if p.tok != rightBrack && err != nil {
+		p.err = err // more helpful than what is wrong with the word
+		p.tok = _EOF
+	}
+	if w == nil {
+		p.followErrExp(lpos, leftBrack)
+		return nil
+	}
+	return w
 }
 
 // zshSubscript parses a subscript as a word, as zsh treats the text between
@@ -2368,13 +2561,11 @@ func (p *Parser) backquoteEnd() bool {
 }
 
 // ValidName returns whether val is a valid name as per the POSIX spec.
-func ValidName(val string) bool { return validName(val) }
-
-func validName[T string | []byte](val T) bool {
-	if len(val) == 0 {
+func ValidName(val string) bool {
+	if val == "" {
 		return false
 	}
-	for i, r := range string(val) {
+	for i, r := range []byte(val) {
 		switch {
 		case asciiLetter(r), r == '_':
 		case i > 0 && asciiDigit(r):
@@ -2385,16 +2576,33 @@ func validName[T string | []byte](val T) bool {
 	return true
 }
 
-func numberLiteral[T string | []byte](val T) bool {
-	if len(val) == 0 {
+func numberLiteral(val string) bool {
+	if val == "" {
 		return false
 	}
-	for _, r := range string(val) {
+	for _, r := range []byte(val) {
 		if !asciiDigit(r) {
 			return false
 		}
 	}
 	return true
+}
+
+// peekParens reports whether the given parentheses follow, ignoring blanks.
+func (p *Parser) peekParens(parens string) bool {
+	r := p.r
+	for i := 0; ; i++ {
+		switch r {
+		case ' ', '\t', escNewl:
+		case rune(parens[0]):
+			if parens = parens[1:]; parens == "" {
+				return true
+			}
+		default:
+			return false
+		}
+		r = rune(p.peekAt(i))
+	}
 }
 
 // validFuncName reports whether name is a valid function name.
@@ -2443,7 +2651,7 @@ func (p *Parser) getAssign(needEqual bool) *Assign {
 // assign parses an assignment, which [Parser.getAssign] wraps to keep
 // a trailing '}' in its value with [LangZsh].
 func (p *Parser) assign(needEqual bool) *Assign {
-	as := &Assign{}
+	as := p.assigns.new()
 	if p.eqlOffs > 0 { // foo=bar
 		nameEnd := p.eqlOffs
 		if p.lang.in(langBashLike|LangMirBSDKorn|LangZsh) && p.val[p.eqlOffs-1] == '+' {
@@ -2528,9 +2736,20 @@ func (p *Parser) assign(needEqual bool) *Assign {
 					p.curErr("arrays cannot be nested")
 					return nil
 				}
-				p.follow(left, `[x]`, assgn)
+				if p.tok.isLit() && strings.HasPrefix(p.val, "+=") && p.lang.in(langBashLike) {
+					ae.Append = true
+					p.val = p.val[2:]
+					p.pos = posAddCol(p.pos, 2)
+					if p.val == "" {
+						p.next()
+					}
+				} else {
+					p.follow(left, `[x]`, assgn)
+				}
 			}
-			if ae.Value = p.getWord(); ae.Value == nil {
+			if ae.Index != nil && p.spaced && p.lang.in(langBashLike) {
+				// no value, as in ([1]= x)
+			} else if ae.Value = p.getWord(); ae.Value == nil {
 				switch p.tok {
 				case _Newl, rightParen, leftBrack:
 					// TODO: support [index]=[
@@ -2573,17 +2792,10 @@ func (p *Parser) peekRedir() bool {
 }
 
 func (p *Parser) doRedirect(s *Stmt) {
-	var r *Redirect
+	r := p.redirs.new()
 	if s.Redirs == nil {
-		var alloc struct {
-			redirs [4]*Redirect
-			redir  Redirect
-		}
-		s.Redirs = alloc.redirs[:0]
-		r = &alloc.redir
-		s.Redirs = append(s.Redirs, r)
+		s.Redirs = p.rdirSlices.slice(r)
 	} else {
-		r = &Redirect{}
 		s.Redirs = append(s.Redirs, r)
 	}
 	r.N = p.getLit()
@@ -2623,18 +2835,16 @@ func (p *Parser) doRedirect(s *Stmt) {
 func (p *Parser) getStmt(readEnd, binCmd, fnBody bool) *Stmt {
 	defer func(n int) { p.openNodes = n }(p.openNodes)
 	p.enterNode()
+	p.expandAlias()
 	pos, ok := p.gotRsrv("!")
-	s := &Stmt{Position: pos}
+	s := p.newStmt(pos)
 	if ok {
 		s.Negated = true
-		if p.stopToken() {
-			p.posErr(s.Pos(), `%#q cannot form a statement alone`, exclMark)
-		}
-		if _, ok := p.gotRsrv("!"); ok {
-			p.posErr(s.Pos(), `cannot negate a command multiple times`)
-		}
+		p.moreBangs(s)
 	}
-	if s = p.gotStmtPipe(s, false); s == nil || p.err != nil {
+	if s.Negated && p.emptyCommand() {
+		s.Comments, p.accComs = p.accComs, nil
+	} else if s = p.gotStmtPipe(s, false); s == nil || p.err != nil {
 		return nil
 	}
 	// instead of using recursion, iterate manually
@@ -2662,7 +2872,7 @@ func (p *Parser) getStmt(readEnd, binCmd, fnBody bool) *Stmt {
 				return nil
 			}
 		}
-		s = &Stmt{Position: s.Position}
+		s = p.newStmt(s.Position)
 		s.Cmd = b
 		s.Comments, b.X.Comments = b.X.Comments, nil
 	}
@@ -2680,6 +2890,29 @@ func (p *Parser) getStmt(readEnd, binCmd, fnBody bool) *Stmt {
 		p.gotLineCom(s)
 	}
 	return s
+}
+
+// moreBangs parses what may follow the `!` which negates s. In Bash, that may
+// be another one, which undoes the first, or nothing after an odd number.
+func (p *Parser) moreBangs(s *Stmt) {
+	for p.lang.in(langBashLike) {
+		if _, ok := p.gotRsrv("!"); !ok {
+			break
+		}
+		s.Negated = !s.Negated
+	}
+	if p.stopToken() && !(s.Negated && p.emptyCommand()) {
+		p.posErr(s.Pos(), `%#q cannot form a statement alone`, exclMark)
+	}
+	if _, ok := p.gotRsrv("!"); ok {
+		p.posErr(s.Pos(), `cannot negate a command multiple times`)
+	}
+}
+
+// emptyCommand reports whether nothing follows a reserved word such as `!`,
+// which Bash allows as if it were a command which succeeds.
+func (p *Parser) emptyCommand() bool {
+	return p.lang.in(langBashLike) && (p.tok == _Newl || p.tok == semicolon || p.tok == _EOF)
 }
 
 // gotLineCom attaches the comment which ended the logical line to s.
@@ -2702,19 +2935,33 @@ func (p *Parser) posixReserved(s *Stmt, pos Pos, feature string) {
 
 func (p *Parser) gotStmtPipe(s *Stmt, binCmd bool) *Stmt {
 	s.Comments, p.accComs = p.accComs, nil
-	for p.peekRedir() {
-		p.doRedirect(s)
+	for p.peekRedir() || p.expandAlias() {
+		if p.peekRedir() {
+			p.doRedirect(s)
+		}
 	}
 	redirsStart := len(s.Redirs)
 	switch p.tok {
 	case _LitWord:
-		if p.gotBlock(s) {
+		keyword := p.val
+		switch {
+		case !p.lang.in(langBashLike):
+		case keyword == "let" || p.isDeclKeyword():
+			if p.peekParens("()") {
+				keyword = "" // a function, as Bash doesn't reserve these
+			}
+		case redirsStart > 0:
+			// In Bash, words are only reserved at the start of a command,
+			// so time is a program in `>f time foo`.
+			keyword = ""
+		}
+		if keyword != "" && p.gotBlock(s) {
 			break
 		}
 		// Set for POSIX words which [Parser.posixReserved] rejects
 		// unless they name a func declaration.
 		var rsrvFeature string
-		switch p.val {
+		switch keyword {
 		case "if":
 			p.ifClause(s)
 		case "while", "until":
@@ -2825,7 +3072,7 @@ func (p *Parser) gotStmtPipe(s *Stmt, binCmd bool) *Stmt {
 			}
 			w := p.wordOne(name)
 			if p.lang.in(LangZsh) && !p.spaced {
-				w.Parts = append(w.Parts, p.wordParts(nil)...)
+				w.Parts = p.wordParts(w.Parts...)
 			}
 			p.callExpr(s, w, false)
 		}
@@ -2854,7 +3101,7 @@ func (p *Parser) gotStmtPipe(s *Stmt, binCmd bool) *Stmt {
 			p.rune()
 			fpos := p.pos
 			p.next()
-			if p.tok == _LitWord && p.val == "{" {
+			if p.tok == _Newl || p.tok == _LitWord && p.val == "{" {
 				p.checkLang(fpos, LangZsh, "anonymous functions")
 			}
 			p.funcDecl(s, fpos, false, true)
@@ -2870,7 +3117,9 @@ func (p *Parser) gotStmtPipe(s *Stmt, binCmd bool) *Stmt {
 		return nil
 	}
 	if redirsStart > 0 && s.Cmd != nil {
-		if _, ok := s.Cmd.(*CallExpr); !ok {
+		switch s.Cmd.(type) {
+		case *CallExpr, *DeclClause, *LetClause:
+		default:
 			p.checkLang(s.Pos(), LangZsh, "redirects before compound commands")
 		}
 	}
@@ -2895,7 +3144,7 @@ func (p *Parser) gotStmtPipe(s *Stmt, binCmd bool) *Stmt {
 		b := &BinaryCmd{OpPos: p.pos, Op: BinCmdOperator(p.tok), X: s}
 		p.next()
 		p.got(_Newl)
-		if b.Y = p.gotStmtPipe(&Stmt{Position: p.pos}, true); b.Y == nil || p.err != nil {
+		if b.Y = p.gotStmtPipe(p.newStmt(p.pos), true); b.Y == nil || p.err != nil {
 			if p.recoverError() {
 				b.Y = &Stmt{Position: recoveredPos}
 			} else {
@@ -2903,7 +3152,7 @@ func (p *Parser) gotStmtPipe(s *Stmt, binCmd bool) *Stmt {
 				break
 			}
 		}
-		s = &Stmt{Position: s.Position}
+		s = p.newStmt(s.Position)
 		s.Cmd = b
 		s.Comments, b.X.Comments = b.X.Comments, nil
 		// in "! x | y", the bang applies to the entire pipeline
@@ -3398,7 +3647,7 @@ func (p *Parser) zshCaseGroup(ci *CaseItem) {
 	p.wordCont = true // like `(a)#b)`
 	p.next()
 	p.wordCont = wordCont
-	ci.Patterns = []*Word{{Parts: p.wordParts([]WordPart{group})}}
+	ci.Patterns = []*Word{{Parts: p.wordParts(group)}}
 }
 
 func (p *Parser) testClause(s *Stmt) {
@@ -3542,11 +3791,14 @@ func (p *Parser) testExprUnary() TestExpr {
 	}
 	switch p.tok {
 	case exclMark:
+		// Like in Bash, it only applies to what is before any && or ||.
 		u := &UnaryTest{OpPos: p.pos, Op: TsNot}
+		p.enterNode()
 		p.next()
-		if u.X = p.testExprBinary(false); u.X == nil {
+		if u.X = p.testExprBinary(true); u.X == nil {
 			p.followErrExp(u.OpPos, u.Op)
 		}
+		p.leaveNode()
 		return u
 	case tsExists, tsRegFile, tsDirect, tsCharSp, tsBlckSp, tsNmPipe,
 		tsSocket, tsSmbLink, tsSticky, tsGIDSet, tsUIDSet, tsGrpOwn,
@@ -3592,7 +3844,11 @@ func (p *Parser) declClause(s *Stmt, assigns []*Assign) {
 	ds := &DeclClause{Variant: p.lit(p.pos, p.val), Assigns: assigns}
 	p.nakedIndex = true
 	p.next()
-	for !p.stopToken() && !p.peekRedir() {
+	for !p.stopToken() {
+		if p.peekRedir() {
+			p.doRedirect(s) // which words may follow
+			continue
+		}
 		if p.hasValidIdent() {
 			ds.Args = append(ds.Args, p.getAssign(false))
 		} else if p.tok == _LitWord && ValidName(p.val) {
@@ -3634,8 +3890,25 @@ func (p *Parser) timeClause(s *Stmt) {
 	if _, ok := p.gotRsrv("-p"); ok {
 		tc.PosixFormat = true
 	}
+	if p.lang.in(langBashLike) {
+		p.gotRsrv("--")
+		for p.tok == _LitWord && p.val == "time" { // the same as just one
+			p.next()
+		}
+	}
 	p.enterNode()
-	tc.Stmt = p.gotStmtPipe(&Stmt{Position: p.pos}, false)
+	st := p.newStmt(p.pos)
+	if p.lang.in(langBashLike) {
+		if _, ok := p.gotRsrv("!"); ok {
+			st.Negated = true
+			p.moreBangs(st)
+		}
+	}
+	if st.Negated && p.emptyCommand() {
+		tc.Stmt = st
+	} else {
+		tc.Stmt = p.gotStmtPipe(st, false)
+	}
 	p.leaveNode()
 	s.Cmd = tc
 }
@@ -3646,12 +3919,12 @@ func (p *Parser) coprocClause(s *Stmt) {
 	defer p.leaveNode()
 	if p.next(); isBashCompoundCommand(p.tok, p.val) {
 		// has no name
-		cc.Stmt = p.gotStmtPipe(&Stmt{Position: p.pos}, false)
+		cc.Stmt = p.gotStmtPipe(p.newStmt(p.pos), false)
 		s.Cmd = cc
 		return
 	}
 	cc.Name = p.getWord()
-	cc.Stmt = p.gotStmtPipe(&Stmt{Position: p.pos}, false)
+	cc.Stmt = p.gotStmtPipe(p.newStmt(p.pos), false)
 	if cc.Stmt == nil {
 		if cc.Name == nil {
 			p.posErr(cc.Coproc, "coproc clause requires a command")
@@ -3730,7 +4003,9 @@ func (p *Parser) letIsPlain(lc *LetClause) bool {
 
 func (p *Parser) bashFuncDecl(s *Stmt) {
 	fpos := p.pos
+	p.funcName = true
 	p.next()
+	p.funcName = false
 	names := make([]*Lit, 0, 1)
 	for p.tok == _LitWord && p.val != "{" {
 		if !p.validFuncName(p.val) {
@@ -3740,7 +4015,8 @@ func (p *Parser) bashFuncDecl(s *Stmt) {
 		names = append(names, p.lit(p.pos, p.val))
 		p.next()
 	}
-	hasParens := p.got(leftParen)
+	// In `function f (cmd)`, the parentheses are those of the body.
+	hasParens := !(p.lang.in(langBashLike) && p.tok == leftParen && !p.peekParens(")")) && p.got(leftParen)
 	switch len(names) {
 	case 0:
 		if hasParens || (p.tok == _LitWord && p.val == "{") {
@@ -3772,10 +4048,10 @@ func (p *Parser) testDecl(s *Stmt) {
 	s.Cmd = td
 }
 
-func (p *Parser) unexpectedInCallExpr(ce *CallExpr) {
+func (p *Parser) unexpectedInCallExpr(args []*Word) {
 	// Note that we'll only keep the first error that happens.
-	if len(ce.Args) > 0 {
-		if cmd := ce.Args[0].Lit(); isBashCompoundCommand(_LitWord, cmd) {
+	if len(args) > 0 {
+		if cmd := args[0].Lit(); isBashCompoundCommand(_LitWord, cmd) {
 			p.checkLang(p.pos, langBashLike, "the %#q builtin", cmd)
 		}
 	}
@@ -3783,28 +4059,36 @@ func (p *Parser) unexpectedInCallExpr(ce *CallExpr) {
 }
 
 func (p *Parser) callExpr(s *Stmt, w *Word, assign bool) {
-	ce := p.call(w)
-	if w == nil {
-		ce.Args = ce.Args[:0]
+	ce := p.calls.new()
+	base := len(p.wordStack)
+	if w != nil {
+		p.wordStack = append(p.wordStack, w)
 	}
 	if assign {
-		ce.Assigns = append(ce.Assigns, p.getAssign(true))
+		as := p.getAssign(true)
+		ce.Assigns = p.asgnSlices.slice(as)
 	}
 loop:
 	for {
+		if len(p.aliasTexts) > 0 && p.followsAliasBlank() && p.expandAlias() {
+			continue
+		}
 		switch p.tok {
 		case _EOF, _Newl, semicolon, and, or, andAnd, orOr, orAnd, andPipe, andBang,
 			dblSemicolon, semiAnd, dblSemiAnd, semiOr:
 			break loop
 		case _LitWord:
-			if len(ce.Args) == 0 && p.hasValidIdent() {
+			if len(p.wordStack) == base && p.hasValidIdent() {
 				ce.Assigns = append(ce.Assigns, p.getAssign(true))
 				break
 			}
-			if len(ce.Args) == 0 && p.isDeclKeyword() {
+			if len(p.wordStack) == base && p.isDeclKeyword() {
 				p.checkInlineAssigns(ce.Assigns)
 				p.declClause(s, ce.Assigns)
 				return
+			}
+			if len(p.wordStack) == base && p.expandAlias() {
+				continue // as in `a=b ll`
 			}
 			if p.stopToken() {
 				break loop
@@ -3812,15 +4096,16 @@ loop:
 			w := p.wordOne(p.lit(p.pos, p.val))
 			p.next()
 			if p.lang.in(LangZsh) && !p.spaced {
-				w.Parts = append(w.Parts, p.wordParts(nil)...)
+				w.Parts = p.wordParts(w.Parts...)
 			}
-			ce.Args = append(ce.Args, w)
+			p.wordStack = append(p.wordStack, w)
 		case _Lit:
-			if len(ce.Args) == 0 && p.hasValidIdent() {
+			if len(p.wordStack) == base && p.hasValidIdent() {
 				ce.Assigns = append(ce.Assigns, p.getAssign(true))
 				break
 			}
-			ce.Args = append(ce.Args, p.wordAnyNumber())
+			w := p.wordAnyNumber()
+			p.wordStack = append(p.wordStack, w)
 		case bckQuote:
 			if p.backquoteEnd() {
 				break loop
@@ -3829,31 +4114,33 @@ loop:
 		case dollBrace, dollDblParen, dollParen, dollar, cmdIn, assgnParen, cmdOut,
 			sglQuote, dollSglQuote, dblQuote, dollDblQuote, dollBrack,
 			globQuest, globStar, globPlus, globAt, globExcl:
-			ce.Args = append(ce.Args, p.wordAnyNumber())
+			w := p.wordAnyNumber()
+			p.wordStack = append(p.wordStack, w)
 		case dblLeftParen:
 			p.curErr("%#q can only be used to open an arithmetic cmd", p.tok)
 		case leftParen:
 			if p.lang.in(LangZsh) && p.r != ')' {
-				ce.Args = append(ce.Args, p.wordAnyNumber())
+				w := p.wordAnyNumber()
+				p.wordStack = append(p.wordStack, w)
 				break
 			}
-			p.unexpectedInCallExpr(ce)
+			p.unexpectedInCallExpr(p.wordStack[base:])
 		case rightParen:
 			if p.quote == subCmd {
 				break loop
 			}
-			p.unexpectedInCallExpr(ce)
+			p.unexpectedInCallExpr(p.wordStack[base:])
 		default:
 			if p.peekRedir() {
 				p.doRedirect(s)
 				continue
 			}
-			p.unexpectedInCallExpr(ce)
+			p.unexpectedInCallExpr(p.wordStack[base:])
 		}
 	}
-	if len(ce.Args) == 0 {
-		ce.Args = nil
-	} else {
+	ce.Args = p.wordSlices.slice(p.wordStack[base:]...)
+	p.wordStack = p.wordStack[:base]
+	if len(ce.Args) > 0 {
 		p.checkInlineAssigns(ce.Assigns)
 	}
 	s.Cmd = ce
@@ -3879,9 +4166,18 @@ func (p *Parser) funcDecl(s *Stmt, pos Pos, long, withParens bool, names ...*Lit
 		fd.Names = names
 	}
 	p.got(_Newl)
-	// TODO: reject any body which isn't a compound command, like a quoted word
-	if fd.Body = p.getStmt(false, false, true); fd.Body == nil {
+	if p.lang.in(LangZsh) {
+		fd.Body = p.getStmt(false, false, true)
+	} else {
+		// The body is a single command, so `f() { a; } && f` calls f.
+		p.enterNode()
+		fd.Body = p.gotStmtPipe(p.newStmt(p.pos), true)
+		p.leaveNode()
+	}
+	if fd.Body == nil {
 		p.followErr(fd.Pos(), "foo()", noQuote("a statement"))
+	} else if p.lang.in(langBashLike) && !compoundCommand(fd.Body.Cmd) {
+		p.posErr(fd.Body.Pos(), "a function body must be a compound command")
 	} else if tc, ok := fd.Body.Cmd.(*TryClause); ok {
 		// Zsh only allows `always` after a block which is a statement by itself.
 		p.posErr(tc.AlwaysPos, "`always` cannot follow a function body")
@@ -3890,6 +4186,15 @@ func (p *Parser) funcDecl(s *Stmt, pos Pos, long, withParens bool, names ...*Lit
 		p.anonFuncArgs(s, fd)
 	}
 	s.Cmd = fd
+}
+
+// compoundCommand reports whether Bash accepts a command as a function body.
+func compoundCommand(cmd Command) bool {
+	switch cmd.(type) {
+	case *Block, *Subshell, *IfClause, *WhileClause, *ForClause, *CaseClause, *ArithmCmd, *TestClause:
+		return true
+	}
+	return false
 }
 
 // anonFuncArgs parses the words following a zsh anonymous function body,

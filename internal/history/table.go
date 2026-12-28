@@ -21,6 +21,10 @@ type table struct {
 	byStr  map[string]int32
 	folded []byte // all commands in lower case; see [command.folded]
 
+	// The last session, host and directory added, as most entries have the same
+	// ones as the entry before.
+	session, host, cwd int32
+
 	// sorted has the commands in order once anything needs it.
 	sorted []int32
 }
@@ -47,7 +51,11 @@ func newTable() *table {
 	return &table{next: 1, byCmd: map[string]int32{}, byStr: map[string]int32{}}
 }
 
-func (t *table) str(b []byte) int32 {
+// str returns the index of a string, given that of one it is likely equal to.
+func (t *table) str(b []byte, guess int32) int32 {
+	if int(guess) < len(t.strs) && t.strs[guess] == string(b) {
+		return guess
+	}
 	i, ok := t.byStr[string(b)]
 	if !ok {
 		i = int32(len(t.strs))
@@ -79,15 +87,19 @@ func (t *table) add(it *item) {
 		for _, c := range it.cmd {
 			t.folded = append(t.folded, lower(c))
 		}
+		if len(t.cmds) == cap(t.cmds) {
+			t.cmds = slices.Grow(t.cmds, len(t.cmds)+16) // less often than append would
+		}
 		t.cmds = append(t.cmds, command{text: text, start: start, end: len(t.folded)})
 		t.byCmd[text] = i
 		if t.sorted != nil {
 			t.sorted = slices.Insert(t.sorted, t.search(text), i)
 		}
 	}
+	t.session, t.host, t.cwd = t.str(it.session, t.session), t.str(it.host, t.host), t.str(it.cwd, t.cwd)
 	r := row{
 		id: it.id, started: it.started, duration: it.duration, exit: int32(it.exit),
-		cmd: i, cwd: t.str(it.cwd), session: t.str(it.session), host: t.str(it.host),
+		cmd: i, cwd: t.cwd, session: t.session, host: t.host,
 	}
 	t.rows = append(t.rows, r)
 
@@ -255,6 +267,17 @@ func (t *table) suggest(prefix, cwd string) (string, bool) {
 // prefixMatches returns the distinct commands starting with prefix, newest
 // first.
 func (t *table) prefixMatches(prefix string, limit int) []string {
+	if n := len(t.withPrefix(prefix)); n > limit && n > 100 {
+		// Looking through the entries is faster than sorting many commands.
+		out := make([]string, 0, max(0, limit))
+		for i := len(t.rows) - 1; i >= 0 && len(out) < limit; i-- {
+			r := &t.rows[i]
+			if c := &t.cmds[r.cmd]; c.lastID == r.id && strings.HasPrefix(c.text, prefix) {
+				out = append(out, c.text)
+			}
+		}
+		return out
+	}
 	found := slices.Clone(t.withPrefix(prefix))
 	slices.SortFunc(found, func(a, b int32) int { return cmp.Compare(t.cmds[b].lastID, t.cmds[a].lastID) })
 	found = found[:max(0, min(limit, len(found)))]

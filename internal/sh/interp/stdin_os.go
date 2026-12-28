@@ -20,7 +20,7 @@ type stdinFile = *os.File
 // newPipe returns an OS pipe; both ends are [*os.File] so they can
 // be inherited by subprocesses.
 func newPipe() (stdinFile, *os.File, error) {
-	return os.Pipe()
+	return pipe()
 }
 
 // newStdinFile converts a reader into the runner's stdin. Readers
@@ -33,7 +33,7 @@ func newStdinFile(r io.Reader) (stdinFile, error) {
 	case nil:
 		return nil, nil
 	default:
-		pr, pw, err := os.Pipe()
+		pr, pw, err := pipe()
 		if err != nil {
 			return nil, err
 		}
