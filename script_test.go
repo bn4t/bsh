@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -256,6 +257,20 @@ func TestStartupFiles(t *testing.T) {
 		if got := output(t, command(t, dir, "--rcfile", rc, "-ic", `echo "[$x]"`)); got != want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, want)
 		}
+	}
+}
+
+// The system's profile must not replace bsh's own prompt with one for bash, as
+// macOS's does if there is a PS1.
+func TestLoginPrompt(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("depends on the system's /etc/profile")
+	}
+	dir := t.TempDir()
+	write(t, filepath.Join(dir, ".profile"), `echo "profile [$PS1]"`+"\n", 0o644)
+	const want = `profile [\s-\v\$ ]` + "\n" + `[\s-\v\$ ]` + "\n"
+	if got := output(t, command(t, dir, "-lic", `echo "[$PS1]"`)); got != want {
+		t.Errorf("got %q, want %q", got, want)
 	}
 }
 

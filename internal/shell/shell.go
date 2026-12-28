@@ -373,13 +373,17 @@ func ConfigDir() string {
 // startup sources profile and rc files, and reports whether one ran exit.
 func (sh *Shell) startup(ctx context.Context) bool {
 	home, _ := os.UserHomeDir()
-	if _, ok := os.LookupEnv("PS1"); !ok && sh.opts.Interactive {
+	login := sh.opts.Login && !sh.opts.NoProfile
+	// The system's profile doesn't get to see the default PS1, unlike in bash:
+	// given one, it sets the system's own prompt for bash, which would then
+	// replace bsh's. That is so on macOS and Debian.
+	if login && sh.sourceFile(ctx, "/etc/profile") {
+		return true
+	}
+	if sh.opts.Interactive && !sh.lookupVar("PS1").IsSet() {
 		sh.runInteractive(ctx, "PS1='"+defaultPS1+"'", "")
 	}
-	if sh.opts.Login && !sh.opts.NoProfile {
-		if sh.sourceFile(ctx, "/etc/profile") {
-			return true
-		}
+	if login {
 		// bsh's own profile, else the ones bash would read.
 		for _, p := range []string{
 			filepath.Join(ConfigDir(), "profile"),
